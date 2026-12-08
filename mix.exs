@@ -13,7 +13,15 @@ defmodule MingaAntigravity.MixProject do
       description: "Google Antigravity CLI (agy acp) agent provider extension for Minga.",
       source_url: @source_url,
       package: package(),
-      docs: [main: "readme", extras: ["README.md"]],
+      docs: [
+        main: "readme",
+        extras: ["README.md"],
+        skip_code_autolink_to: [
+          "Minga.Extension.Providers",
+          "MingaAgent.Provider",
+          "MingaAgent.Event"
+        ]
+      ],
       dialyzer: [plt_core_path: "priv/plts", plt_local_path: "priv/plts"],
       deps: deps()
     ]

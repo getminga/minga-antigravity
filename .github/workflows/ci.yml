@@ -41,6 +41,9 @@ jobs:
       - name: Run tests
         run: mix test --warnings-as-errors
 
+      - name: Build docs
+        run: mix docs --warnings-as-errors
+
       - name: Verify Hex package build
         run: mix hex.build
 
