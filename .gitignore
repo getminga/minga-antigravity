@@ -1,4 +1,5 @@
 /_build/
 /deps/
+/priv/plts/
 *.ez
 erl_crash.dump

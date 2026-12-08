@@ -10,11 +10,19 @@ defmodule MingaAntigravity.MixProject do
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
-      description:
-        "Unofficial Google Antigravity CLI (agy acp) agent provider extension for Minga.",
+      description: "Google Antigravity CLI (agy acp) agent provider extension for Minga.",
       source_url: @source_url,
       package: package(),
+      dialyzer: [plt_core_path: "priv/plts", plt_local_path: "priv/plts"],
       deps: deps()
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
+        dialyzer: :test
+      ]
     ]
   end
 
@@ -35,5 +43,9 @@ defmodule MingaAntigravity.MixProject do
     ]
   end
 
-  defp deps, do: []
+  defp deps do
+    [
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
+    ]
+  end
 end

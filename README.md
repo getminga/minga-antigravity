@@ -1,6 +1,6 @@
 # Minga Antigravity Extension (`minga-antigravity`)
 
-Unofficial third-party [Minga](https://github.com/getminga/minga) extension that connects Google Antigravity CLI (`agy acp`) as an external agent provider using the Agent Client Protocol (ACP) over stdio.
+An extension for [Minga](https://github.com/getminga/minga) that connects Google Antigravity CLI (`agy acp`) as an external agent provider using the Agent Client Protocol (ACP) over stdio.
 
 ## Prerequisites
 

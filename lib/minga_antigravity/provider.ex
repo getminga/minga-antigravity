@@ -18,7 +18,7 @@ defmodule MingaAntigravity.Provider do
   @default_thinking_options ["low", "medium", "high", "xhigh"]
 
   @typep pending_rpc ::
-           {:init, GenServer.from()}
+           {:init, GenServer.from() | nil}
            | {:session_new, GenServer.from() | nil}
            | {:prompt, String.t()}
            | {:config_option, GenServer.from(), String.t(), String.t(), term()}
@@ -36,9 +36,9 @@ defmodule MingaAntigravity.Provider do
            acp_session_id: String.t() | nil,
            active_request_id: String.t() | nil,
            active_prompt_rpc_id: Protocol.rpc_id() | nil,
-           cancelling_rpc_ids: MapSet.t(Protocol.rpc_id()),
+           cancelling_rpc_ids: %{Protocol.rpc_id() => true},
            pending_permissions: %{String.t() => {Protocol.rpc_id(), [map()]}},
-           denied_tool_calls: MapSet.t(String.t()),
+           denied_tool_calls: %{String.t() => true},
            models: [map()],
            current_model: String.t() | nil,
            thinking_level: String.t() | nil,
@@ -117,9 +117,9 @@ defmodule MingaAntigravity.Provider do
       acp_session_id: nil,
       active_request_id: nil,
       active_prompt_rpc_id: nil,
-      cancelling_rpc_ids: MapSet.new(),
+      cancelling_rpc_ids: %{},
       pending_permissions: %{},
-      denied_tool_calls: MapSet.new(),
+      denied_tool_calls: %{},
       models: [],
       current_model: Keyword.get(config, :model),
       thinking_level: nil,
@@ -152,7 +152,7 @@ defmodule MingaAntigravity.Provider do
     req_id = request.request_id
     emit(state, req_id, %Event.AgentStart{})
 
-    if is_binary(state.acp_session_id) and MapSet.size(state.cancelling_rpc_ids) == 0 do
+    if is_binary(state.acp_session_id) and map_size(state.cancelling_rpc_ids) == 0 do
       state = dispatch_prompt(state, req_id, text)
       {:reply, :ok, state}
     else
@@ -172,7 +172,7 @@ defmodule MingaAntigravity.Provider do
 
         cancelling =
           if state.active_prompt_rpc_id != nil,
-            do: MapSet.put(state.cancelling_rpc_ids, state.active_prompt_rpc_id),
+            do: Map.put(state.cancelling_rpc_ids, state.active_prompt_rpc_id, true),
             else: state.cancelling_rpc_ids
 
         {next_state, cancelling}
@@ -205,17 +205,25 @@ defmodule MingaAntigravity.Provider do
         state
       end
 
-    state =
+    state = %{
       state
-      |> Map.put(:acp_session_id, nil)
-      |> Map.put(:active_request_id, nil)
-      |> Map.put(:active_prompt_rpc_id, nil)
-      |> Map.put(:cancelling_rpc_ids, MapSet.new())
-      |> Map.put(:token_usage, nil)
-      |> Map.put(:queued_prompt, nil)
-      |> Map.put(:pending_permissions, %{})
-      |> Map.put(:denied_tool_calls, MapSet.new())
-      |> send_rpc("session/new", Protocol.session_new_params(state.workdir), {:session_new, nil})
+      | acp_session_id: nil,
+        active_request_id: nil,
+        active_prompt_rpc_id: nil,
+        cancelling_rpc_ids: %{},
+        token_usage: nil,
+        queued_prompt: nil,
+        pending_permissions: %{},
+        denied_tool_calls: %{}
+    }
+
+    state =
+      send_rpc(
+        state,
+        "session/new",
+        Protocol.session_new_params(state.workdir),
+        {:session_new, nil}
+      )
 
     {:reply, :ok, state}
   end
@@ -293,7 +301,7 @@ defmodule MingaAntigravity.Provider do
 
         denied =
           if decision == :reject,
-            do: MapSet.put(state.denied_tool_calls, tool_call_id),
+            do: Map.put(state.denied_tool_calls, tool_call_id, true),
             else: state.denied_tool_calls
 
         {:noreply, %{state | pending_permissions: rest, denied_tool_calls: denied}}
@@ -365,7 +373,7 @@ defmodule MingaAntigravity.Provider do
         fail_active_request(state, kind, message)
 
       {{:prompt, req_id}, {:ok, result}} ->
-        state = %{state | cancelling_rpc_ids: MapSet.delete(state.cancelling_rpc_ids, id)}
+        state = %{state | cancelling_rpc_ids: Map.delete(state.cancelling_rpc_ids, id)}
 
         if state.active_request_id == req_id do
           finish_prompt_turn(state, req_id, result)
@@ -374,7 +382,7 @@ defmodule MingaAntigravity.Provider do
         end
 
       {{:prompt, req_id}, {:error, err}} ->
-        state = %{state | cancelling_rpc_ids: MapSet.delete(state.cancelling_rpc_ids, id)}
+        state = %{state | cancelling_rpc_ids: Map.delete(state.cancelling_rpc_ids, id)}
 
         if state.active_request_id == req_id do
           {kind, message} = classify_rpc_error(err)
@@ -454,8 +462,8 @@ defmodule MingaAntigravity.Provider do
 
       {:tool_end, call_id, name, status, output, is_error} when is_binary(req_id) ->
         {outcome, denied} =
-          if MapSet.member?(state.denied_tool_calls, call_id) do
-            {:denied, MapSet.delete(state.denied_tool_calls, call_id)}
+          if Map.has_key?(state.denied_tool_calls, call_id) do
+            {:denied, Map.delete(state.denied_tool_calls, call_id)}
           else
             {if(status == :complete, do: :complete, else: :error), state.denied_tool_calls}
           end
@@ -556,7 +564,7 @@ defmodule MingaAntigravity.Provider do
            state
        )
        when is_binary(sid) do
-    if MapSet.size(cancelling) == 0 do
+    if map_size(cancelling) == 0 do
       dispatch_prompt(%{state | queued_prompt: nil}, req_id, text)
     else
       state
