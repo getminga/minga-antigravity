@@ -81,44 +81,70 @@ end
 defmodule MingaAgent.Event do
   @moduledoc false
   @type t :: struct()
-  defmodule AgentStart, do: defstruct([])
-  defmodule AgentEnd, do: defstruct([:usage, :outcome])
-  defmodule TextDelta, do: defstruct([:delta])
-  defmodule ThinkingDelta, do: defstruct([:delta])
 
-  defmodule ToolStart,
-    do: defstruct([:tool_call_id, :name, :invocation_key, :entry_id, args: %{}])
+  defmodule AgentStart do
+    @moduledoc false
+    defstruct []
+  end
 
-  defmodule ToolUpdate, do: defstruct([:tool_call_id, :name, partial_result: ""])
+  defmodule AgentEnd do
+    @moduledoc false
+    defstruct [:usage, :outcome]
+  end
 
-  defmodule ToolEnd,
-    do:
-      defstruct([
-        :tool_call_id,
-        :name,
-        :outcome,
-        :reason,
-        :output,
-        :invocation_key,
-        result: "",
-        is_error: false
-      ])
+  defmodule TextDelta do
+    @moduledoc false
+    defstruct [:delta]
+  end
 
-  defmodule ToolApproval,
-    do: defstruct([:tool_call_id, :name, :reply_to, :working_directory, args: %{}])
+  defmodule ThinkingDelta do
+    @moduledoc false
+    defstruct [:delta]
+  end
 
-  defmodule ContextUsage,
-    do:
-      defstruct([
-        :estimated_tokens,
-        :context_limit,
-        :reported_tokens,
-        estimation_method: :estimated
-      ])
+  defmodule ToolStart do
+    @moduledoc false
+    defstruct [:tool_call_id, :name, :invocation_key, :entry_id, args: %{}]
+  end
+
+  defmodule ToolUpdate do
+    @moduledoc false
+    defstruct [:tool_call_id, :name, partial_result: ""]
+  end
+
+  defmodule ToolEnd do
+    @moduledoc false
+    defstruct [
+      :tool_call_id,
+      :name,
+      :outcome,
+      :reason,
+      :output,
+      :invocation_key,
+      result: "",
+      is_error: false
+    ]
+  end
+
+  defmodule ToolApproval do
+    @moduledoc false
+    defstruct [:tool_call_id, :name, :reply_to, :working_directory, args: %{}]
+  end
+
+  defmodule ContextUsage do
+    @moduledoc false
+    defstruct [
+      :estimated_tokens,
+      :context_limit,
+      :reported_tokens,
+      estimation_method: :estimated
+    ]
+  end
 
   defmodule Error do
+    @moduledoc false
     @type kind :: :provider_error | :auth_failed | :unknown
-    defstruct([:message, kind: :unknown, provider: nil, recovery: nil, usage_limit: nil])
+    defstruct [:message, kind: :unknown, provider: nil, recovery: nil, usage_limit: nil]
   end
 end
 

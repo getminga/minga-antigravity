@@ -13,6 +13,7 @@ defmodule MingaAntigravity.MixProject do
       description: "Google Antigravity CLI (agy acp) agent provider extension for Minga.",
       source_url: @source_url,
       package: package(),
+      docs: [main: "readme", extras: ["README.md"]],
       dialyzer: [plt_core_path: "priv/plts", plt_local_path: "priv/plts"],
       deps: deps()
     ]
@@ -32,7 +33,7 @@ defmodule MingaAntigravity.MixProject do
     ]
   end
 
-  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(env) when env in [:dev, :test], do: ["lib", "test/support"]
   defp elixirc_paths(_env), do: ["lib"]
 
   defp package do
@@ -45,7 +46,8 @@ defmodule MingaAntigravity.MixProject do
 
   defp deps do
     [
-      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:ex_doc, "~> 0.37", only: :dev, runtime: false}
     ]
   end
 end
