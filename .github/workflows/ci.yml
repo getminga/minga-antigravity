@@ -74,11 +74,7 @@ jobs:
         run: mix deps.get
 
       - name: Build PLT
-        env:
-          MIX_ENV: test
         run: mix dialyzer --plt
 
       - name: Run Dialyzer
-        env:
-          MIX_ENV: test
         run: mix dialyzer

@@ -52,25 +52,29 @@ defmodule MingaAntigravity do
   def init(config) do
     binary = Keyword.get(config, :binary, "agy")
 
-    with {:ok, reporter} <-
-           Minga.Extension.Providers.register(
-             id: @provider_id,
-             module: MingaAntigravity.Provider,
-             display_name: @display_name,
-             capabilities: [:streaming, :tools, :thinking, :model_switching]
-           ) do
-      status =
-        case System.find_executable(binary) do
-          nil ->
-            {:unavailable, :missing_binary,
-             "Antigravity CLI (#{binary}) was not found on PATH. Install agy and sign in with: agy"}
+    status =
+      case System.find_executable(binary) do
+        nil ->
+          {:unavailable, :missing_binary,
+           "Antigravity CLI (#{binary}) was not found on PATH. Install agy and sign in with: agy"}
 
-          _path ->
-            {:ready, "Antigravity CLI (ACP)"}
-        end
+        _path ->
+          {:ready, "Antigravity CLI (ACP)"}
+      end
 
-      :ok = Minga.Extension.Providers.report_status(reporter, status)
-      {:ok, %{reporter: reporter}}
+    if Code.ensure_loaded?(Minga.Extension.Supervisor) do
+      with {:ok, reporter} <-
+             Minga.Extension.Providers.register(
+               id: @provider_id,
+               module: MingaAntigravity.Provider,
+               display_name: @display_name,
+               capabilities: [:streaming, :tools, :thinking, :model_switching]
+             ),
+           :ok <- Minga.Extension.Providers.report_status(reporter, status) do
+        {:ok, %{reporter: reporter}}
+      end
+    else
+      {:error, :minga_host_required}
     end
   end
 end

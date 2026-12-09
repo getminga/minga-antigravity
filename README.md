@@ -12,6 +12,12 @@ An extension for [Minga](https://github.com/getminga/minga) that connects Google
 Add the extension to `~/.config/minga/config.exs`:
 
 ```elixir
+extension :minga_antigravity, hex: "minga_antigravity"
+```
+
+Or install from Git:
+
+```elixir
 extension :minga_antigravity, git: "https://github.com/getminga/minga-antigravity"
 ```
 

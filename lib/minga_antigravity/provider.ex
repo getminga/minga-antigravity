@@ -54,7 +54,7 @@ defmodule MingaAntigravity.Provider do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @impl MingaAgent.Provider
-  @spec send_prompt(MingaAgent.Provider.provider(), MingaAgent.Session.Request.t()) ::
+  @spec send_prompt(MingaAgent.Provider.provider(), map()) ::
           :ok | {:error, term()}
   def send_prompt(pid, request), do: GenServer.call(pid, {:send_prompt, request}, 30_000)
 
@@ -90,7 +90,7 @@ defmodule MingaAntigravity.Provider do
   def cycle_thinking_level(pid), do: GenServer.call(pid, :cycle_thinking_level, 15_000)
 
   @impl MingaAgent.Provider
-  @spec set_model(MingaAgent.Provider.provider(), MingaAgent.ModelSelection.t() | String.t()) ::
+  @spec set_model(MingaAgent.Provider.provider(), term()) ::
           :ok | {:error, term()}
   def set_model(pid, model), do: GenServer.call(pid, {:set_model, model}, 15_000)
 
@@ -252,8 +252,8 @@ defmodule MingaAntigravity.Provider do
 
   def handle_call(:working_folder, _from, state) do
     folder =
-      if Code.ensure_loaded?(MingaAgent.WorkingFolder) do
-        apply(MingaAgent.WorkingFolder, :at, [state.workdir])
+      if Code.ensure_loaded?(Minga.Extension.Supervisor) do
+        MingaAgent.WorkingFolder.at(state.workdir)
       else
         {:folder, state.workdir}
       end
@@ -536,7 +536,7 @@ defmodule MingaAntigravity.Provider do
     }
   end
 
-  @spec fail_prompt_turn(state(), String.t(), Event.Error.kind(), String.t()) :: state()
+  @spec fail_prompt_turn(state(), String.t(), Event.error_kind(), String.t()) :: state()
   defp fail_prompt_turn(state, req_id, kind, message) do
     emit(state, req_id, %Event.Error{message: message, kind: kind, provider: "antigravity"})
 
@@ -544,7 +544,7 @@ defmodule MingaAntigravity.Provider do
     %{state | active_request_id: nil, active_prompt_rpc_id: nil, pending_permissions: %{}}
   end
 
-  @spec fail_active_request(state(), Event.Error.kind(), String.t()) :: state()
+  @spec fail_active_request(state(), Event.error_kind(), String.t()) :: state()
   defp fail_active_request(%{active_request_id: nil} = state, _kind, _message), do: state
 
   defp fail_active_request(%{active_request_id: req_id} = state, kind, message),
@@ -666,13 +666,13 @@ defmodule MingaAntigravity.Provider do
     if Keyword.has_key?(opts, :binary) do
       opts
     else
-      if Code.ensure_loaded?(Minga.Config.Options) do
+      if Code.ensure_loaded?(Minga.Extension.Supervisor) do
         [
-          binary: Minga.Config.Options.get_extension_option(:minga_antigravity, :binary),
-          model: Minga.Config.Options.get_extension_option(:minga_antigravity, :model),
-          mode: Minga.Config.Options.get_extension_option(:minga_antigravity, :mode),
-          agent: Minga.Config.Options.get_extension_option(:minga_antigravity, :agent),
-          sandbox: Minga.Config.Options.get_extension_option(:minga_antigravity, :sandbox)
+          binary: Minga.Config.get_extension_option(:minga_antigravity, :binary),
+          model: Minga.Config.get_extension_option(:minga_antigravity, :model),
+          mode: Minga.Config.get_extension_option(:minga_antigravity, :mode),
+          agent: Minga.Config.get_extension_option(:minga_antigravity, :agent),
+          sandbox: Minga.Config.get_extension_option(:minga_antigravity, :sandbox)
         ]
       else
         []
@@ -707,13 +707,13 @@ defmodule MingaAntigravity.Provider do
     uncached = Map.get(usage, "inputTokens", 0)
     cached_read = Map.get(usage, "cachedReadTokens", 0)
 
-    TurnUsage.new(
-      uncached + cached_read,
-      Map.get(usage, "outputTokens", 0),
-      cached_read,
-      Map.get(usage, "cachedWriteTokens", 0),
-      0.0
-    )
+    %TurnUsage{
+      input: uncached + cached_read,
+      output: Map.get(usage, "outputTokens", 0),
+      cache_read: cached_read,
+      cache_write: Map.get(usage, "cachedWriteTokens", 0),
+      cost: 0.0
+    }
   end
 
   @spec find_config_value([map()], String.t()) :: String.t() | nil
@@ -810,7 +810,7 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
-  @spec classify_rpc_error(map()) :: {Event.Error.kind(), String.t()}
+  @spec classify_rpc_error(map()) :: {Event.error_kind(), String.t()}
   defp classify_rpc_error(err) do
     message = format_rpc_error(err)
     lower = String.downcase(message)
