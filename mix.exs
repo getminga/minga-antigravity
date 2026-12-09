@@ -6,7 +6,7 @@ defmodule MingaAntigravity.MixProject do
   def project do
     [
       app: :minga_antigravity,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       description: "Google Antigravity CLI (agy acp) agent provider extension for Minga.",
@@ -31,13 +31,13 @@ defmodule MingaAntigravity.MixProject do
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib .formatter.exs mix.exs README.md LICENSE)
+      files: ~w(lib .formatter.exs mix.exs README.md CHANGELOG.md LICENSE)
     ]
   end
 
   defp deps do
     [
-      {:minga_sdk, "~> 0.2.0"},
+      {:minga_sdk, "~> 0.2.1"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.37", only: :dev, runtime: false}
     ]
