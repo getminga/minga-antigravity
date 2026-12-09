@@ -5,9 +5,29 @@ defmodule MingaAntigravity.ProviderTest do
   alias MingaAntigravity.Provider
 
   @mock_acp """
-  import json, sys
+  import json, os, sys
 
   session_counter = 0
+  image_support = os.environ.get("MOCK_IMAGE_SUPPORT", "1") == "1"
+  resume_support = os.environ.get("MOCK_RESUME_SUPPORT", "1") == "1"
+  pid_file = os.environ.get("MOCK_PID_FILE")
+  if pid_file:
+      with open(pid_file, "a") as f:
+          f.write(f"{os.getpid()}\\n")
+
+  def session_payload(sid):
+      return {
+          "sessionId": sid,
+          "models": {"availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]},
+          "configOptions": [
+              {"id": "model", "currentValue": "gemini-4-neon-high"},
+              {
+                  "id": "thought_level",
+                  "currentValue": "high",
+                  "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]
+              }
+          ]
+      }
 
   for line in sys.stdin:
       line = line.strip()
@@ -17,35 +37,51 @@ defmodule MingaAntigravity.ProviderTest do
       method = msg.get("method")
       mid = msg.get("id")
       if method == "initialize":
-          print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+          caps = {
+              "loadSession": True,
+              "promptCapabilities": {"image": image_support},
+              "sessionCapabilities": {
+                  "load": {},
+                  "fork": {},
+                  **({"resume": {}} if resume_support else {})
+              }
+          }
+          print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": caps}}), flush=True)
       elif method == "session/new":
           session_counter += 1
           sid = f"sess-{session_counter}"
-          print(json.dumps({
-              "jsonrpc": "2.0",
-              "id": mid,
-              "result": {
-                  "sessionId": sid,
-                  "models": {"availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]},
-                  "configOptions": [
-                      {"id": "model", "currentValue": "gemini-4-neon-high"},
-                      {
-                          "id": "thought_level",
-                          "currentValue": "high",
-                          "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]
-                      }
-                  ]
-              }
-          }), flush=True)
+          print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
+      elif method == "session/resume":
+          sid = msg["params"]["sessionId"]
+          if sid == "missing-sess":
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Session not found"}}), flush=True)
+          else:
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
+      elif method == "session/load":
+          sid = msg["params"]["sessionId"]
+          if sid == "missing-sess":
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Session not found"}}), flush=True)
+          else:
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED_HISTORY"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
+      elif method == "session/fork":
+          session_counter += 1
+          sid = f"fork-{session_counter}"
+          print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
       elif method == "session/set_config_option":
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
       elif method == "session/prompt":
           sid = msg["params"]["sessionId"]
-          text = msg["params"]["prompt"][0]["text"]
+          blocks = msg["params"]["prompt"]
+          text = blocks[0].get("text", "")
           if text == "AUTH_ERROR":
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required: not logged in"}}), flush=True)
           elif text == "NEW_SESSION_ECHO":
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": sid}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "ECHO_BLOCKS":
+              summary = ",".join(b.get("type", "?") for b in blocks)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{sid}:{summary}"}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
           else:
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}}}}), flush=True)
@@ -191,7 +227,201 @@ defmodule MingaAntigravity.ProviderTest do
     GenServer.stop(pid)
   end
 
-  defp setup_mock_acp do
+  test "supports image attachments when supported and warns when unsupported" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-img",
+               messages: [
+                 %{
+                   role: :user,
+                   content: [
+                     %{type: :text, text: "ECHO_BLOCKS"},
+                     %{type: :image, data: <<137, 80, 78, 71>>, media_type: "image/png"}
+                   ]
+                 }
+               ]
+             })
+
+    assert_receive {:agent_provider_event, "req-img",
+                    %Event.TextDelta{delta: "sess-1:text,image"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-img", %Event.AgentEnd{}}, 2_000
+    GenServer.stop(pid)
+
+    {dir2, wrapper2} = setup_mock_acp(%{"MOCK_IMAGE_SUPPORT" => "0"})
+    on_exit(fn -> File.rm_rf(dir2) end)
+
+    {:ok, pid2} = Provider.start_link(subscriber: self(), workdir: dir2, binary: wrapper2)
+
+    assert :ok =
+             Provider.send_prompt(pid2, %{
+               request_id: "req-noimg",
+               messages: [
+                 %{
+                   role: :user,
+                   content: [
+                     %{type: :text, text: "ECHO_BLOCKS"},
+                     %{type: :image, data: <<1, 2, 3>>, media_type: "image/png"}
+                   ]
+                 }
+               ]
+             })
+
+    assert_receive {:agent_provider_event, "req-noimg",
+                    %Event.SystemMessage{level: :warning, message: msg}},
+                   2_000
+
+    assert msg =~ "does not support image attachments"
+
+    assert_receive {:agent_provider_event, "req-noimg", %Event.TextDelta{delta: "sess-1:text"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-noimg", %Event.AgentEnd{}}, 2_000
+    GenServer.stop(pid2)
+  end
+
+  test "resumes persisted session, falls back to session/new when missing, and forks" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+    store_path = Path.join(dir, "session_map.json")
+
+    # 1. Start session with minga session_id and verify it persists ACP sessionId
+    {:ok, pid1} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        session_id: "minga-1",
+        store_path: store_path
+      )
+
+    assert :ok =
+             Provider.send_prompt(pid1, %{
+               request_id: "req-p1",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-p1", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "req-p1", %Event.AgentEnd{}}, 2_000
+    assert {:ok, [%{"modelId" => "gemini-4-neon-high"}]} = Provider.available_models(pid1)
+    assert MingaAntigravity.SessionMap.get("minga-1", store_path: store_path) == "sess-1"
+    GenServer.stop(pid1)
+
+    # 2. Restart with same minga session_id -> resumes "sess-1"
+    {:ok, pid2} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        session_id: "minga-1",
+        store_path: store_path
+      )
+
+    assert :ok =
+             Provider.send_prompt(pid2, %{
+               request_id: "req-p2",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-p2", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "req-p2", %Event.AgentEnd{}}, 2_000
+
+    # 3. Fork creates a new forked session
+    assert {:ok, "fork-1"} = Provider.fork_session(pid2)
+    GenServer.stop(pid2)
+
+    # 4. Missing remote session falls back to session/new with warning
+    {:ok, pid3} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        resume_session_id: "missing-sess"
+      )
+
+    assert :ok =
+             Provider.send_prompt(pid3, %{
+               request_id: "req-p3",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-p3",
+                    %Event.SystemMessage{level: :warning, message: warn_msg}},
+                   2_000
+
+    assert warn_msg =~ "Could not resume Antigravity session missing-sess"
+    assert_receive {:agent_provider_event, "req-p3", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "req-p3", %Event.AgentEnd{}}, 2_000
+    GenServer.stop(pid3)
+  end
+
+  test "runs concurrent sessions independently and reaps/respawns idle subprocesses" do
+    {dir1, wrapper1} = setup_mock_acp()
+    pid_file = Path.join(dir1, "pids.txt")
+    {dir2, wrapper2} = setup_mock_acp(%{"MOCK_PID_FILE" => pid_file})
+    on_exit(fn -> File.rm_rf(dir1) end)
+    on_exit(fn -> File.rm_rf(dir2) end)
+
+    {:ok, p1} = Provider.start_link(subscriber: self(), workdir: dir1, binary: wrapper1)
+
+    {:ok, p2} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir2,
+        binary: wrapper2,
+        idle_timeout_ms: 80
+      )
+
+    # Concurrent prompts do not leak across sessions
+    assert :ok =
+             Provider.send_prompt(p1, %{
+               request_id: "r1",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert :ok =
+             Provider.send_prompt(p2, %{
+               request_id: "r2",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "r1", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "r1", %Event.AgentEnd{}}, 2_000
+    assert_receive {:agent_provider_event, "r2", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "r2", %Event.AgentEnd{}}, 2_000
+
+    # Wait for p2 idle timeout to reap its subprocess
+    Process.sleep(160)
+
+    [first_pid_str] = pid_file |> File.read!() |> String.split("\n", trim: true)
+    assert {_, exit_code} = System.cmd("kill", ["-0", first_pid_str], stderr_to_stdout: true)
+    assert exit_code != 0
+
+    # Sending another prompt to p2 transparently respawns a new OS process and resumes sess-1
+    assert :ok =
+             Provider.send_prompt(p2, %{
+               request_id: "r3",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "r3", %Event.TextDelta{delta: "sess-1"}}, 2_000
+    assert_receive {:agent_provider_event, "r3", %Event.AgentEnd{}}, 2_000
+
+    pids = pid_file |> File.read!() |> String.split("\n", trim: true)
+    assert length(pids) == 2
+    assert Enum.at(pids, 0) != Enum.at(pids, 1)
+
+    GenServer.stop(p1)
+    GenServer.stop(p2)
+  end
+
+  defp setup_mock_acp(env \\ %{}) do
     dir =
       Path.join(System.tmp_dir!(), "minga-antigravity-test-#{System.unique_integer([:positive])}")
 
@@ -203,8 +433,13 @@ defmodule MingaAntigravity.ProviderTest do
     python = System.find_executable("python3")
     assert is_binary(python)
 
+    exports =
+      Enum.map_join(env, "\n", fn {k, v} ->
+        "export #{k}=\"#{v}\""
+      end)
+
     wrapper = Path.join(dir, "mock-agy")
-    File.write!(wrapper, "#!/bin/sh\nexec #{python} #{script}\n")
+    File.write!(wrapper, "#!/bin/sh\n#{exports}\nexec #{python} #{script}\n")
     File.chmod!(wrapper, 0o755)
     {dir, wrapper}
   end

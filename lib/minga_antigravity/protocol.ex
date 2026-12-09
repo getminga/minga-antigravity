@@ -76,13 +76,54 @@ defmodule MingaAntigravity.Protocol do
     %{"cwd" => cwd, "mcpServers" => []}
   end
 
+  @doc "Builds the ACP `session/resume` params."
+  @spec session_resume_params(String.t(), String.t()) :: map()
+  def session_resume_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  end
+
+  @doc "Builds the ACP `session/load` params."
+  @spec session_load_params(String.t(), String.t()) :: map()
+  def session_load_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  end
+
+  @doc "Builds the ACP `session/fork` params."
+  @spec session_fork_params(String.t(), String.t()) :: map()
+  def session_fork_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  end
+
+  @doc "Builds an ACP text content block."
+  @spec text_block(String.t()) :: map()
+  def text_block(text) when is_binary(text) do
+    %{"type" => "text", "text" => text}
+  end
+
+  @doc "Builds an ACP base64 image content block."
+  @spec image_block(String.t(), binary()) :: map()
+  def image_block(mime_type, raw_bytes) when is_binary(mime_type) and is_binary(raw_bytes) do
+    %{
+      "type" => "image",
+      "mimeType" => mime_type,
+      "data" => Base.encode64(raw_bytes)
+    }
+  end
+
+  @doc "Builds the ACP `session/prompt` params from content blocks."
+  @spec session_prompt_blocks_params(String.t(), [map()]) :: map()
+  def session_prompt_blocks_params(session_id, blocks)
+      when is_binary(session_id) and is_list(blocks) do
+    %{
+      "sessionId" => session_id,
+      "prompt" => blocks
+    }
+  end
+
   @doc "Builds the ACP `session/prompt` params for a text prompt."
   @spec session_prompt_params(String.t(), String.t()) :: map()
   def session_prompt_params(session_id, text) when is_binary(session_id) and is_binary(text) do
-    %{
-      "sessionId" => session_id,
-      "prompt" => [%{"type" => "text", "text" => text}]
-    }
+    session_prompt_blocks_params(session_id, [text_block(text)])
   end
 
   @doc "Builds the ACP `session/cancel` params."

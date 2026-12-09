@@ -35,6 +35,16 @@ defmodule MingaAntigravity do
     description: "Run agy acp with --sandbox enabled"
   )
 
+  option(:idle_timeout_ms, :non_neg_integer,
+    default: 600_000,
+    description:
+      "Milliseconds of inactivity before reaping the idle agy acp subprocess (0 disables)"
+  )
+
+  command(:antigravity_usage, "Check Antigravity plan quota",
+    execute: {MingaAntigravity.Usage, :check_command}
+  )
+
   @impl true
   @spec name() :: atom()
   def name, do: :minga_antigravity

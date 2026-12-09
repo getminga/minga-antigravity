@@ -40,3 +40,8 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 - `:mode` (default `nil`): Optional initial execution mode (`"default"`, `"accept-edits"`, `"auto"`, `"plan"`).
 - `:agent` (default `nil`): Optional custom agent name passed via `--agent`.
 - `:sandbox` (default `false`): Pass `--sandbox` to `agy acp`.
+- `:idle_timeout_ms` (default `600_000`): Milliseconds of inactivity before reaping the idle `agy acp` subprocess (`0` disables).
+
+## Commands
+
+- `:antigravity_usage`: Runs `agy usage --json` once on demand and displays remaining quota in the editor notice bar.
