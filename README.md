@@ -41,6 +41,19 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 - `:agent` (default `nil`): Optional custom agent name passed via `--agent`.
 - `:sandbox` (default `false`): Pass `--sandbox` to `agy acp`.
 - `:idle_timeout_ms` (default `600_000`): Milliseconds of inactivity before reaping the idle `agy acp` subprocess (`0` disables).
+- `:ide_mcp` (default `true`): Expose live Minga buffers, LSP diagnostics, and background jobs to `agy` via a localhost HTTP MCP server.
+
+## IDE MCP Tools
+
+When `:ide_mcp` is enabled and `agy` advertises `mcpCapabilities.http`, the provider starts a per-session localhost HTTP MCP server on `127.0.0.1` with a random bearer token and exposes 7 tools:
+
+- `minga_list_buffers`: List open Minga buffers and their dirty/read-only state.
+- `minga_read_buffer`: Read live line-bounded content (including unsaved edits) from an open buffer.
+- `minga_lsp_diagnostics`: Query live LSP and compiler diagnostics for a file or workspace.
+- `minga_start_job`: Start a background shell job or named service tracked by Minga's job ledger.
+- `minga_list_jobs`: List background jobs and services in the current Minga session.
+- `minga_job_output`: Read live or final output for a Minga background job.
+- `minga_cancel_job`: Cancel a running Minga background job.
 
 ## Commands
 

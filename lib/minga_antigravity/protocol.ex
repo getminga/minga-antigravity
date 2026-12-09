@@ -70,28 +70,43 @@ defmodule MingaAntigravity.Protocol do
     }
   end
 
+  @doc "Builds an ACP HTTP MCP server entry with bearer token authentication."
+  @spec http_mcp_server(String.t(), String.t(), String.t()) :: map()
+  def http_mcp_server(name, url, token)
+      when is_binary(name) and is_binary(url) and is_binary(token) do
+    %{
+      "name" => name,
+      "type" => "http",
+      "url" => url,
+      "headers" => [%{"name" => "Authorization", "value" => "Bearer #{token}"}]
+    }
+  end
+
   @doc "Builds the ACP `session/new` params."
-  @spec session_new_params(String.t()) :: map()
-  def session_new_params(cwd) when is_binary(cwd) do
-    %{"cwd" => cwd, "mcpServers" => []}
+  @spec session_new_params(String.t(), [map()]) :: map()
+  def session_new_params(cwd, mcp_servers \\ []) when is_binary(cwd) and is_list(mcp_servers) do
+    %{"cwd" => cwd, "mcpServers" => mcp_servers}
   end
 
   @doc "Builds the ACP `session/resume` params."
-  @spec session_resume_params(String.t(), String.t()) :: map()
-  def session_resume_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
-    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  @spec session_resume_params(String.t(), String.t(), [map()]) :: map()
+  def session_resume_params(session_id, cwd, mcp_servers \\ [])
+      when is_binary(session_id) and is_binary(cwd) and is_list(mcp_servers) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => mcp_servers}
   end
 
   @doc "Builds the ACP `session/load` params."
-  @spec session_load_params(String.t(), String.t()) :: map()
-  def session_load_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
-    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  @spec session_load_params(String.t(), String.t(), [map()]) :: map()
+  def session_load_params(session_id, cwd, mcp_servers \\ [])
+      when is_binary(session_id) and is_binary(cwd) and is_list(mcp_servers) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => mcp_servers}
   end
 
   @doc "Builds the ACP `session/fork` params."
-  @spec session_fork_params(String.t(), String.t()) :: map()
-  def session_fork_params(session_id, cwd) when is_binary(session_id) and is_binary(cwd) do
-    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => []}
+  @spec session_fork_params(String.t(), String.t(), [map()]) :: map()
+  def session_fork_params(session_id, cwd, mcp_servers \\ [])
+      when is_binary(session_id) and is_binary(cwd) and is_list(mcp_servers) do
+    %{"sessionId" => session_id, "cwd" => cwd, "mcpServers" => mcp_servers}
   end
 
   @doc "Builds an ACP text content block."

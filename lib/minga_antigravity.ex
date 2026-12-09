@@ -41,6 +41,12 @@ defmodule MingaAntigravity do
       "Milliseconds of inactivity before reaping the idle agy acp subprocess (0 disables)"
   )
 
+  option(:ide_mcp, :boolean,
+    default: true,
+    description:
+      "Expose Minga buffers, LSP diagnostics, and background jobs to agy via a local HTTP MCP server"
+  )
+
   command(:antigravity_usage, "Check Antigravity plan quota",
     execute: {MingaAntigravity.Usage, :check_command}
   )
@@ -81,10 +87,41 @@ defmodule MingaAntigravity do
                capabilities: [:streaming, :tools, :thinking, :model_switching]
              ),
            :ok <- Minga.Extension.Providers.report_status(reporter, status) do
+        :persistent_term.put({__MODULE__, :reporter}, reporter)
         {:ok, %{reporter: reporter}}
       end
     else
       {:error, :minga_host_required}
+    end
+  end
+
+  @doc "Reports normalized ACP `availableModels` to Minga when the host supports `report_models/2`."
+  @spec report_models([map()]) :: :ok
+  def report_models(available_models) when is_list(available_models) do
+    if Code.ensure_loaded?(Minga.Extension.Supervisor) and
+         function_exported?(Minga.Extension.Providers, :report_models, 2) do
+      case :persistent_term.get({__MODULE__, :reporter}, nil) do
+        nil ->
+          :ok
+
+        reporter ->
+          models =
+            Enum.flat_map(available_models, fn
+              %{"modelId" => id} = m when is_binary(id) ->
+                [%{id: id, name: Map.get(m, "name", id)}]
+
+              %{id: id} = m when is_binary(id) ->
+                [%{id: id, name: Map.get(m, :name, id)}]
+
+              _other ->
+                []
+            end)
+
+          _ = apply(Minga.Extension.Providers, :report_models, [reporter, models])
+          :ok
+      end
+    else
+      :ok
     end
   end
 end

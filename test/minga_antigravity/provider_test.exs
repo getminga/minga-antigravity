@@ -10,10 +10,17 @@ defmodule MingaAntigravity.ProviderTest do
   session_counter = 0
   image_support = os.environ.get("MOCK_IMAGE_SUPPORT", "1") == "1"
   resume_support = os.environ.get("MOCK_RESUME_SUPPORT", "1") == "1"
+  mcp_http_support = os.environ.get("MOCK_MCP_HTTP", "0") == "1"
+  record_file = os.environ.get("MOCK_RECORD_FILE")
   pid_file = os.environ.get("MOCK_PID_FILE")
   if pid_file:
       with open(pid_file, "a") as f:
           f.write(f"{os.getpid()}\\n")
+
+  def record_event(event):
+      if record_file:
+          with open(record_file, "a") as f:
+              f.write(json.dumps(event) + "\\n")
 
   def session_payload(sid):
       return {
@@ -40,6 +47,7 @@ defmodule MingaAntigravity.ProviderTest do
           caps = {
               "loadSession": True,
               "promptCapabilities": {"image": image_support},
+              "mcpCapabilities": {"http": mcp_http_support},
               "sessionCapabilities": {
                   "load": {},
                   "fork": {},
@@ -48,6 +56,7 @@ defmodule MingaAntigravity.ProviderTest do
           }
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": caps}}), flush=True)
       elif method == "session/new":
+          record_event({"method": method, "params": msg.get("params", {})})
           session_counter += 1
           sid = f"sess-{session_counter}"
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
@@ -69,6 +78,7 @@ defmodule MingaAntigravity.ProviderTest do
           sid = f"fork-{session_counter}"
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
       elif method == "session/set_config_option":
+          record_event({"method": method, "params": msg.get("params", {})})
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
       elif method == "session/prompt":
           sid = msg["params"]["sessionId"]
@@ -419,6 +429,165 @@ defmodule MingaAntigravity.ProviderTest do
 
     GenServer.stop(p1)
     GenServer.stop(p2)
+  end
+
+  test "passes HTTP MCP server when mcpCapabilities.http is true and stops it on exit and idle" do
+    dir =
+      Path.join(System.tmp_dir!(), "minga-antigravity-mcp-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    record_file = Path.join(dir, "records.jsonl")
+
+    {acp_dir, wrapper} =
+      setup_mock_acp(%{"MOCK_MCP_HTTP" => "1", "MOCK_RECORD_FILE" => record_file})
+
+    on_exit(fn -> File.rm_rf(acp_dir) end)
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        idle_timeout_ms: 80,
+        mcp_backend: MingaAntigravity.MCPServerTest.FakeBackend
+      )
+
+    # Wait for session/new to be recorded
+    records = wait_for_records(record_file, 1)
+    [session_new] = records
+    assert session_new["method"] == "session/new"
+
+    assert [
+             %{
+               "name" => "minga-ide",
+               "type" => "http",
+               "url" => url,
+               "headers" => [%{"name" => "Authorization", "value" => "Bearer " <> _token}]
+             }
+           ] = session_new["params"]["mcpServers"]
+
+    %URI{port: mcp_port} = URI.parse(url)
+    assert is_integer(mcp_port)
+
+    # Verify MCPServer is reachable
+    assert {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, mcp_port, [:binary, active: false])
+    :gen_tcp.close(sock)
+
+    # Idle timeout stops MCPServer
+    Process.sleep(160)
+
+    assert {:error, :econnrefused} =
+             :gen_tcp.connect({127, 0, 0, 1}, mcp_port, [:binary, active: false])
+
+    # Sending a prompt wakes up subprocess and starts a fresh MCPServer
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "wake-1",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "wake-1", %Event.AgentEnd{}}, 2_000
+    GenServer.stop(pid)
+  end
+
+  test "omits mcpServers when mcpCapabilities.http is false or ide_mcp is false" do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "minga-antigravity-nomcp-#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    record_no_cap = Path.join(dir, "no_cap.jsonl")
+
+    {acp_dir1, wrapper1} =
+      setup_mock_acp(%{"MOCK_MCP_HTTP" => "0", "MOCK_RECORD_FILE" => record_no_cap})
+
+    on_exit(fn -> File.rm_rf(acp_dir1) end)
+
+    {:ok, p1} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper1)
+    [r1] = wait_for_records(record_no_cap, 1)
+    assert r1["params"]["mcpServers"] == []
+    GenServer.stop(p1)
+
+    record_disabled = Path.join(dir, "disabled.jsonl")
+
+    {acp_dir2, wrapper2} =
+      setup_mock_acp(%{"MOCK_MCP_HTTP" => "1", "MOCK_RECORD_FILE" => record_disabled})
+
+    on_exit(fn -> File.rm_rf(acp_dir2) end)
+
+    {:ok, p2} =
+      Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper2, ide_mcp: false)
+
+    [r2] = wait_for_records(record_disabled, 1)
+    assert r2["params"]["mcpServers"] == []
+    GenServer.stop(p2)
+  end
+
+  test "opts[:model] sends session/set_config_option when different from ACP initial model" do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "minga-antigravity-model-#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    record_file = Path.join(dir, "model.jsonl")
+
+    {acp_dir, wrapper} =
+      setup_mock_acp(%{"MOCK_RECORD_FILE" => record_file})
+
+    on_exit(fn -> File.rm_rf(acp_dir) end)
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        model: "gemini-4-neon-xhigh"
+      )
+
+    records = wait_for_records(record_file, 2)
+    assert Enum.at(records, 0)["method"] == "session/new"
+    set_cfg = Enum.at(records, 1)
+    assert set_cfg["method"] == "session/set_config_option"
+    assert set_cfg["params"]["configId"] == "model"
+    assert set_cfg["params"]["value"] == "gemini-4-neon-xhigh"
+
+    assert {:ok, %{model: %{id: "gemini-4-neon-xhigh"}}} = Provider.get_state(pid)
+    GenServer.stop(pid)
+  end
+
+  defp wait_for_records(path, expected_count, attempts \\ 40)
+  defp wait_for_records(path, _expected_count, 0), do: read_records(path)
+
+  defp wait_for_records(path, expected_count, attempts) do
+    records = read_records(path)
+
+    if length(records) >= expected_count do
+      records
+    else
+      Process.sleep(25)
+      wait_for_records(path, expected_count, attempts - 1)
+    end
+  end
+
+  defp read_records(path) do
+    if File.exists?(path) do
+      path
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.map(&JSON.decode!/1)
+    else
+      []
+    end
   end
 
   defp setup_mock_acp(env \\ %{}) do
