@@ -315,8 +315,14 @@ defmodule MingaAntigravity.IDEBackend do
   defp find_buffer_pid(raw_path, resolved_path) do
     Enum.find_value([resolved_path, raw_path], fn candidate ->
       case apply(Minga.Buffer, :pid_for_file, [candidate]) do
-        pid when is_pid(pid) -> pid
-        _other -> apply(Minga.Buffer, :pid_for_path, [candidate])
+        {:ok, pid} when is_pid(pid) ->
+          pid
+
+        _other ->
+          case apply(Minga.Buffer, :pid_for_path, [candidate]) do
+            {:ok, pid} when is_pid(pid) -> pid
+            _other -> nil
+          end
       end
     end)
   end
