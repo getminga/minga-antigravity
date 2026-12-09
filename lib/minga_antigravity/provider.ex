@@ -113,6 +113,7 @@ defmodule MingaAntigravity.Provider do
           :ok | {:error, term()}
   def set_model(pid, model), do: GenServer.call(pid, {:set_model, model}, 15_000)
 
+  @impl MingaAgent.Provider
   @doc "Forks the active ACP session into a new ACP session ID when supported by `agy`."
   @spec fork_session(MingaAgent.Provider.provider()) :: {:ok, String.t()} | {:error, term()}
   def fork_session(pid), do: GenServer.call(pid, :fork_session, 30_000)
