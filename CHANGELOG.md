@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Requires `minga_sdk` 0.2.1. The thinking-level display needs a Minga build that includes getminga/minga#5453.
 
 - `/model` lists Antigravity's models as soon as Minga starts: the extension runs `agy models` in the background after it loads, so startup and config reloads never wait for it. If `agy` is signed out, slow or lists nothing, Antigravity stays selectable, its `/model` row says why, and the list fills in when a session reports its models.
 - Each model is listed once (for example "Gemini 4 Carbon"), with its thinking levels (Low, Medium, High, XHigh) reported to Minga. With a Minga build that includes getminga/minga#5453, the chat header shows the model and level apart, and the thinking menu and `/thinking` offer only that model's levels. Older Minga builds list each model once and ignore the levels.

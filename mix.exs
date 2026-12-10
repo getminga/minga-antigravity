@@ -6,7 +6,7 @@ defmodule MingaAntigravity.MixProject do
   def project do
     [
       app: :minga_antigravity,
-      version: "0.2.0",
+      version: "0.3.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       description: "Google Antigravity CLI (agy acp) agent provider extension for Minga.",
