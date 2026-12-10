@@ -25,9 +25,19 @@ defmodule MingaAntigravity.ProviderTest do
   def session_payload(sid):
       return {
           "sessionId": sid,
-          "models": {"availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]},
+          "models": {"availableModels": [
+              {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+              {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+              {"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+              {"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+              {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}
+          ]},
           "configOptions": [
-              {"id": "model", "currentValue": "gemini-4-neon-high"},
+              {
+                  "id": "model",
+                  "currentValue": "gemini-4-neon",
+                  "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-carbon"}, {"value": "gemini-pro-orchestrator-neon"}]
+              },
               {
                   "id": "thought_level",
                   "currentValue": "high",
@@ -198,11 +208,11 @@ defmodule MingaAntigravity.ProviderTest do
 
     assert_receive {:agent_provider_event, "req-reject", %Event.AgentEnd{}}, 2_000
 
-    # 2. cycle_thinking_level rotates through thought_level options and updates state
-    assert {:ok, %{"level" => "xhigh"}} = Provider.cycle_thinking_level(pid)
-    assert {:ok, %{thinking_level: "xhigh"}} = Provider.get_state(pid)
+    # 2. cycle_thinking_level rotates through the current model's levels (Neon lists low and high)
     assert {:ok, %{"level" => "low"}} = Provider.cycle_thinking_level(pid)
     assert {:ok, %{thinking_level: "low"}} = Provider.get_state(pid)
+    assert {:ok, %{"level" => "high"}} = Provider.cycle_thinking_level(pid)
+    assert {:ok, %{thinking_level: "high"}} = Provider.get_state(pid)
     assert {:folder, ^dir} = Provider.working_folder(pid)
 
     # 3. new_session starts a fresh ACP sessionId
@@ -319,7 +329,7 @@ defmodule MingaAntigravity.ProviderTest do
 
     assert_receive {:agent_provider_event, "req-p1", %Event.TextDelta{delta: "sess-1"}}, 2_000
     assert_receive {:agent_provider_event, "req-p1", %Event.AgentEnd{}}, 2_000
-    assert {:ok, [%{"modelId" => "gemini-4-neon-high"}]} = Provider.available_models(pid1)
+    assert {:ok, [%{"modelId" => "gemini-4-neon-high"} | _rest]} = Provider.available_models(pid1)
     assert MingaAntigravity.SessionMap.get("minga-1", store_path: store_path) == "sess-1"
     GenServer.stop(pid1)
 
@@ -529,22 +539,8 @@ defmodule MingaAntigravity.ProviderTest do
     GenServer.stop(p2)
   end
 
-  test "opts[:model] sends session/set_config_option when different from ACP initial model" do
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "minga-antigravity-model-#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf(dir) end)
-
-    record_file = Path.join(dir, "model.jsonl")
-
-    {acp_dir, wrapper} =
-      setup_mock_acp(%{"MOCK_RECORD_FILE" => record_file})
-
-    on_exit(fn -> File.rm_rf(acp_dir) end)
+  test "a model id with a level, as saved before levels were listed, starts on that model and level" do
+    {dir, record_file, wrapper} = recorded_mock_acp()
 
     {:ok, pid} =
       Provider.start_link(
@@ -558,11 +554,62 @@ defmodule MingaAntigravity.ProviderTest do
     assert Enum.at(records, 0)["method"] == "session/new"
     set_cfg = Enum.at(records, 1)
     assert set_cfg["method"] == "session/set_config_option"
-    assert set_cfg["params"]["configId"] == "model"
-    assert set_cfg["params"]["value"] == "gemini-4-neon-xhigh"
+    assert set_cfg["params"]["configId"] == "thought_level"
+    assert set_cfg["params"]["value"] == "xhigh"
 
-    assert {:ok, %{model: %{id: "gemini-4-neon-xhigh"}}} = Provider.get_state(pid)
+    assert {:ok, %{model: %{id: "gemini-4-neon", name: "Gemini 4 Neon"}, thinking_level: "xhigh"}} =
+             Provider.get_state(pid)
+
     GenServer.stop(pid)
+  end
+
+  test "opts[:model] and opts[:thinking_level] select the model, then its level" do
+    {dir, record_file, wrapper} = recorded_mock_acp()
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        model: "gemini-4-carbon",
+        thinking_level: "low"
+      )
+
+    [_new, model, level] = wait_for_records(record_file, 3)
+    assert %{"configId" => "model", "value" => "gemini-4-carbon"} = model["params"]
+    assert %{"configId" => "thought_level", "value" => "low"} = level["params"]
+
+    assert {:ok,
+            %{model: %{id: "gemini-4-carbon", name: "Gemini 4 Carbon"}, thinking_level: "low"}} =
+             Provider.get_state(pid)
+
+    # Cycling follows the levels this model offers, not every level the session knows.
+    assert {:ok, %{"level" => "high"}} = Provider.cycle_thinking_level(pid)
+    assert {:ok, %{"level" => "low"}} = Provider.cycle_thinking_level(pid)
+
+    assert :ok = Provider.set_model(pid, "gemini-4-neon")
+    assert :ok = Provider.set_thinking_level(pid, "high")
+
+    assert {:ok, %{model: %{id: "gemini-4-neon"}, thinking_level: "high"}} =
+             Provider.get_state(pid)
+
+    GenServer.stop(pid)
+  end
+
+  defp recorded_mock_acp do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "minga-antigravity-model-#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    record_file = Path.join(dir, "model.jsonl")
+    {acp_dir, wrapper} = setup_mock_acp(%{"MOCK_RECORD_FILE" => record_file})
+    on_exit(fn -> File.rm_rf(acp_dir) end)
+    {dir, record_file, wrapper}
   end
 
   defp wait_for_records(path, expected_count, attempts \\ 40)
