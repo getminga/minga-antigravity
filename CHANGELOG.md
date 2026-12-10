@@ -6,6 +6,8 @@
 - Each model is listed once (for example "Gemini 4 Carbon"), with its thinking levels (Low, Medium, High, XHigh) reported to Minga. With a Minga build that includes getminga/minga#5453, the chat header shows the model and level apart, and the thinking menu and `/thinking` offer only that model's levels. Older Minga builds list each model once and ignore the levels.
 - The provider takes `thinking_level` at start, and keeps the model and level you picked when an idle `agy` is restarted. A model or level picked before the session is ready is applied once it is.
 - A model id saved or configured with a level, such as `gemini-4-neon-high`, starts on that model and level.
+- If `agy` refuses the model or level a session should start on, each prompt fails with agy's reason instead of running on another model, until you pick one it accepts. A prompt sent while the session is still applying them waits for them.
+- A listing that takes too long is stopped, and its `agy models` process is killed.
 
 ## 0.2.0
 

@@ -60,6 +60,8 @@ defmodule MingaAntigravity.Provider do
            denied_tool_calls: %{String.t() => true},
            models: [map()],
            catalog: [Models.entry()],
+           initial_pending: %{String.t() => true},
+           config_failures: %{String.t() => String.t()},
            requested_model: String.t() | nil,
            requested_thinking_level: String.t() | nil,
            current_model: String.t() | nil,
@@ -189,6 +191,8 @@ defmodule MingaAntigravity.Provider do
       denied_tool_calls: %{},
       models: [],
       catalog: [],
+      initial_pending: %{},
+      config_failures: %{},
       requested_model: requested_model,
       requested_thinking_level: requested_thinking_level,
       current_model: requested_model,
@@ -445,6 +449,7 @@ defmodule MingaAntigravity.Provider do
            mcp_server: nil,
            acp_session_id: nil,
            pending_rpcs: %{},
+           initial_pending: %{},
            line_buffer: [],
            replaying?: false
        }}
@@ -540,21 +545,38 @@ defmodule MingaAntigravity.Provider do
           maybe_dispatch_queued_prompt(state)
         end
 
-      {{:config_option, from, config_id, value, reply_value}, {:ok, _result}} ->
+      {{:config_option, from, config_id, value, reply_value}, {:ok, result}} ->
         GenServer.reply(from, reply_value)
-        state = apply_local_config_option(state, config_id, value)
+
+        state =
+          state
+          |> apply_local_config_option(config_id, value)
+          |> apply_reported_config(result)
+          |> clear_config_failure(config_id)
+
         if state.active_request_id == nil, do: schedule_idle_timer(state), else: state
 
       {{:config_option, from, _config_id, _value, _reply_value}, {:error, err}} ->
         GenServer.reply(from, {:error, format_rpc_error(err)})
         if state.active_request_id == nil, do: schedule_idle_timer(state), else: state
 
-      {{:initial_config, config_id, value, _previous}, {:ok, _result}} ->
-        apply_local_config_option(state, config_id, value)
+      {{:initial_config, config_id, value, _previous}, {:ok, result}} ->
+        state
+        |> apply_local_config_option(config_id, value)
+        |> apply_reported_config(result)
+        |> initial_config_settled(config_id)
 
-      # The session keeps what it started on; Minga learns it from `get_state/1`.
-      {{:initial_config, config_id, _value, previous}, {:error, _err}} ->
-        apply_current_config_option(state, config_id, previous)
+      # The session keeps what it started on. Minga still shows the requested model and level, so
+      # every prompt fails with the reason until one is picked that agy accepts, instead of running
+      # on a model or level the header does not name.
+      {{:initial_config, config_id, value, previous}, {:error, err}} ->
+        message =
+          "Antigravity could not switch #{config_label(config_id)} to #{value}: " <>
+            "#{format_rpc_error(err)}. Choose another model or thinking level."
+
+        %{state | config_failures: Map.put(state.config_failures, config_id, message)}
+        |> apply_current_config_option(config_id, previous)
+        |> initial_config_settled(config_id)
 
       {nil, _reply} ->
         state
@@ -673,6 +695,7 @@ defmodule MingaAntigravity.Provider do
         resume_session_id: nil,
         models: models,
         catalog: catalog,
+        config_failures: %{},
         current_model: requested_model || acp_current_model,
         thinking_level: requested_level || acp_thinking_level,
         thinking_options: thinking_options
@@ -685,8 +708,16 @@ defmodule MingaAntigravity.Provider do
     |> continue_after_session_created()
   end
 
+  # A prompt waits until the requested model and level are applied, so it never runs on another.
   @spec continue_after_session_created(state()) :: state()
   defp continue_after_session_created(state) do
+    if map_size(state.initial_pending) > 0,
+      do: state,
+      else: run_queued_prompt(state)
+  end
+
+  @spec run_queued_prompt(state()) :: state()
+  defp run_queued_prompt(state) do
     case state.queued_prompt do
       {req_id, blocks} ->
         state = %{state | queued_prompt: nil}
@@ -817,6 +848,12 @@ defmodule MingaAntigravity.Provider do
     do: fail_prompt_turn(state, req_id, kind, message)
 
   @spec dispatch_prompt(state(), String.t(), [map()]) :: state()
+  defp dispatch_prompt(%{config_failures: failures} = state, req_id, _blocks)
+       when map_size(failures) > 0 do
+    message = failures |> Map.values() |> Enum.join(" ")
+    fail_prompt_turn(%{state | active_request_id: req_id}, req_id, :provider_error, message)
+  end
+
   defp dispatch_prompt(state, req_id, blocks) do
     has_image? = Enum.any?(blocks, &(Map.get(&1, "type") == "image"))
 
@@ -848,7 +885,7 @@ defmodule MingaAntigravity.Provider do
            state
        )
        when is_binary(sid) do
-    if map_size(cancelling) == 0 do
+    if map_size(cancelling) == 0 and map_size(state.initial_pending) == 0 do
       dispatch_prompt(%{state | queued_prompt: nil}, req_id, blocks)
     else
       state
@@ -860,7 +897,10 @@ defmodule MingaAntigravity.Provider do
   @spec set_acp_config(state(), String.t(), String.t(), GenServer.from(), term()) ::
           {:reply, :ok | {:error, term()}, state()} | {:noreply, state()}
   defp set_acp_config(%{acp_session_id: nil} = state, config_id, value, _from, reply_value) do
-    {:reply, reply_value, apply_local_config_option(state, config_id, value)}
+    state =
+      state |> apply_local_config_option(config_id, value) |> clear_config_failure(config_id)
+
+    {:reply, reply_value, state}
   end
 
   defp set_acp_config(state, config_id, value, from, reply_value) do
@@ -900,13 +940,43 @@ defmodule MingaAntigravity.Provider do
   defp send_initial_config(state, config_id, value, current) do
     params = Protocol.set_config_option_params(state.acp_session_id, config_id, value)
 
-    send_rpc(
-      state,
-      "session/set_config_option",
-      params,
-      {:initial_config, config_id, value, current}
+    %{state | initial_pending: Map.put(state.initial_pending, config_id, true)}
+    |> send_rpc("session/set_config_option", params, {:initial_config, config_id, value, current})
+  end
+
+  @spec initial_config_settled(state(), String.t()) :: state()
+  defp initial_config_settled(state, config_id) do
+    state = %{state | initial_pending: Map.delete(state.initial_pending, config_id)}
+
+    if map_size(state.initial_pending) == 0 and map_size(state.cancelling_rpc_ids) == 0,
+      do: continue_after_session_created(state),
+      else: state
+  end
+
+  @spec clear_config_failure(state(), String.t()) :: state()
+  defp clear_config_failure(state, config_id),
+    do: %{state | config_failures: Map.delete(state.config_failures, config_id)}
+
+  @spec config_label(String.t()) :: String.t()
+  defp config_label("model"), do: "the model"
+  defp config_label("thought_level"), do: "the thinking level"
+  defp config_label(other), do: other
+
+  # agy answers a config change with every option's current value; keep what it reports.
+  @spec apply_reported_config(state(), map()) :: state()
+  defp apply_reported_config(state, %{"configOptions" => options}) when is_list(options) do
+    state
+    |> apply_current_config_option(
+      "model",
+      find_config_value(options, "model") || state.current_model
+    )
+    |> apply_current_config_option(
+      "thought_level",
+      find_config_value(options, "thought_level") || state.thinking_level
     )
   end
+
+  defp apply_reported_config(state, _result), do: state
 
   # A model or level chosen before the ACP session exists, or while an idle subprocess is reaped,
   # is applied when the next session is created.

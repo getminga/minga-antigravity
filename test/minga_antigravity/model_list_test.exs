@@ -72,6 +72,49 @@ defmodule MingaAntigravity.ModelListTest do
     assert_receive {:DOWN, ^ref, :process, ^runner, _reason}
   end
 
+  @tag :tmp_dir
+  test "a listing that times out kills the agy process", %{tmp_dir: dir} do
+    pid_file = Path.join(dir, "agy.pid")
+    agy = Path.join(dir, "agy")
+    File.write!(agy, "#!/bin/sh\necho $$ > #{pid_file}\nexec sleep 300\n")
+    File.chmod!(agy, 0o755)
+    test = self()
+
+    # A deadline the test fires itself, so nothing depends on how long the script takes to start.
+    {:ok, list} =
+      ModelList.start_link(binary: agy, reporter: reporter(test), timeout_ms: 3_600_000)
+
+    os_pid = wait_for_pid(pid_file)
+    %{task: %Task{ref: ref}} = :sys.get_state(list)
+    send(list, {:timeout, ref})
+
+    assert_receive {:reported, {:failed, reason}}
+    assert reason =~ "did not answer"
+    assert wait_until_dead(os_pid)
+  end
+
+  defp wait_for_pid(path) do
+    case File.read(path) do
+      {:ok, text} when text != "" -> String.trim(text)
+      _not_yet -> wait_for_pid(path)
+    end
+  end
+
+  # The OS reaps a killed process on its own schedule; poll its state, bounded by attempts.
+  defp wait_until_dead(os_pid, attempts \\ 500)
+  defp wait_until_dead(_os_pid, 0), do: false
+
+  defp wait_until_dead(os_pid, attempts) do
+    case System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true) do
+      {_output, 0} ->
+        Process.sleep(10)
+        wait_until_dead(os_pid, attempts - 1)
+
+      {_output, _status} ->
+        true
+    end
+  end
+
   test "the failure label keeps the provider's ready label and names the reason" do
     assert ModelList.failed_label("agy models timed out") ==
              "Antigravity CLI (ACP) · models not listed yet: agy models timed out"

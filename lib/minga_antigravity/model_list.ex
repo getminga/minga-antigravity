@@ -12,6 +12,8 @@ defmodule MingaAntigravity.ModelList do
   require Logger
 
   @default_timeout_ms 15_000
+  # How long a timed-out listing has to stop its `agy` process before its task is killed outright.
+  @shutdown_ms 2_000
   @ready_label "Antigravity CLI (ACP)"
 
   @typedoc """
@@ -30,6 +32,7 @@ defmodule MingaAntigravity.ModelList do
            runner: runner(),
            reporter: reporter(),
            timeout_ms: pos_integer(),
+           shutdown_ms: non_neg_integer(),
            task_supervisor: pid(),
            task: Task.t() | nil,
            timer: reference() | nil
@@ -51,6 +54,7 @@ defmodule MingaAntigravity.ModelList do
     state = %{
       binary: Keyword.get(opts, :binary, "agy"),
       runner: Keyword.get(opts, :runner, &run_agy_models/1),
+      shutdown_ms: Keyword.get(opts, :shutdown_ms, @shutdown_ms),
       reporter: Keyword.get(opts, :reporter, &report/1),
       timeout_ms: Keyword.get(opts, :timeout_ms, @default_timeout_ms),
       task_supervisor: task_supervisor,
@@ -82,8 +86,10 @@ defmodule MingaAntigravity.ModelList do
     finish(state, {:failed, "agy models stopped: #{inspect(reason)}"})
   end
 
+  # Stopping the task stops the `agy` process it runs: the default runner traps the exit, kills its
+  # OS process and returns, within `:shutdown_ms`.
   def handle_info({:timeout, ref}, %{task: %Task{ref: ref} = task} = state) do
-    _ = Task.shutdown(task, :brutal_kill)
+    _ = Task.shutdown(task, state.shutdown_ms)
     finish(state, {:failed, "agy models did not answer in #{state.timeout_ms} ms"})
   end
 
@@ -115,20 +121,48 @@ defmodule MingaAntigravity.ModelList do
     :ok
   end
 
+  # Runs `<binary> models` in the calling task. The task traps exits, so stopping it on a timeout
+  # kills the OS process instead of leaving it running after its port closes.
   @spec run_agy_models(String.t()) :: {:ok, String.t()} | {:error, String.t()}
   defp run_agy_models(binary) do
+    Process.flag(:trap_exit, true)
+
     case System.find_executable(binary) do
       nil ->
         {:error, "#{binary} was not found on PATH"}
 
       executable ->
-        case System.cmd(executable, ["models"], stderr_to_stdout: true) do
-          {output, 0} -> {:ok, output}
-          {output, status} -> {:error, "agy models exited with #{status}: #{last_line(output)}"}
-        end
+        port =
+          Port.open({:spawn_executable, executable}, [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            args: ["models"]
+          ])
+
+        {:os_pid, os_pid} = Port.info(port, :os_pid)
+        collect(port, os_pid, [])
     end
   rescue
     error -> {:error, Exception.message(error)}
+  end
+
+  @spec collect(port(), non_neg_integer(), iodata()) :: {:ok, String.t()} | {:error, String.t()}
+  defp collect(port, os_pid, output) do
+    receive do
+      {^port, {:data, data}} ->
+        collect(port, os_pid, [output, data])
+
+      {^port, {:exit_status, 0}} ->
+        {:ok, IO.iodata_to_binary(output)}
+
+      {^port, {:exit_status, status}} ->
+        {:error, "agy models exited with #{status}: #{last_line(IO.iodata_to_binary(output))}"}
+
+      {:EXIT, _from, reason} ->
+        _ = System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+        exit(reason)
+    end
   end
 
   @spec last_line(String.t()) :: String.t()
