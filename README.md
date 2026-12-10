@@ -30,13 +30,13 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 ## Usage
 
 1. Restart Minga (or reload extensions).
-2. Open `/model` in the agent chat buffer and select **Antigravity**.
+2. Open `/model` in the agent chat buffer and select **Antigravity**, or one of its models (`/model antigravity:gemini-4-carbon`). The models are listed with `agy models` in the background once the extension loads, one row per model; pick its thinking level from the chat header or with `/thinking`.
 3. Chat normally. Tool calls, streaming responses, context usage, and interactive approval prompts run inside Minga's agent panel while `agy acp` manages the underlying session on your local Google account.
 
 ## Options
 
 - `:binary` (default `"agy"`): Executable name or path for the Antigravity CLI.
-- `:model` (default `nil`): Optional initial model slug.
+- `:model` (default `nil`): Optional initial model, such as `gemini-4-neon`, or `gemini-4-neon-high` for a model and level.
 - `:mode` (default `nil`): Optional initial execution mode (`"default"`, `"accept-edits"`, `"auto"`, `"plan"`).
 - `:agent` (default `nil`): Optional custom agent name passed via `--agent`.
 - `:sandbox` (default `false`): Pass `--sandbox` to `agy acp`.

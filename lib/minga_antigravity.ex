@@ -3,6 +3,8 @@ defmodule MingaAntigravity do
   Minga extension that connects Google Antigravity CLI (`agy acp`) as an external agent provider.
 
   Registers `"antigravity"` via `Minga.Extension.Providers.register/2` so users can select Antigravity from `/model` and run conversations on their local `agy` login.
+
+  Once the extension is running, `MingaAntigravity.ModelList` lists the models with `agy models` in the background and reports them, so `/model` offers them before Antigravity has been used. Each model is listed once, with the thinking levels it offers (see `MingaAntigravity.Models`).
   """
 
   use Minga.Extension
@@ -17,7 +19,8 @@ defmodule MingaAntigravity do
 
   option(:model, :string_or_nil,
     default: nil,
-    description: "Optional default model slug passed to agy acp (for example gemini-4-neon-high)"
+    description:
+      "Optional default model passed to agy acp (for example gemini-4-neon, or gemini-4-neon-high for a level)"
   )
 
   option(:mode, :string_or_nil,
@@ -63,6 +66,28 @@ defmodule MingaAntigravity do
   @spec version() :: String.t()
   def version, do: "0.1.0"
 
+  @doc """
+  Starts the extension's processes: the background model listing, when the `agy` binary is on PATH.
+
+  Minga starts this after `init/1`, under the extension's supervisor, and stops it with the extension.
+  """
+  @impl true
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(config) do
+    binary = Keyword.get(config, :binary) || "agy"
+
+    children =
+      if System.find_executable(binary),
+        do: [{MingaAntigravity.ModelList, binary: binary}],
+        else: []
+
+    %{
+      id: __MODULE__,
+      start: {Supervisor, :start_link, [children, [strategy: :one_for_one]]},
+      type: :supervisor
+    }
+  end
+
   @impl true
   @spec init(keyword()) :: {:ok, map()} | {:error, term()}
   def init(config) do
@@ -95,33 +120,49 @@ defmodule MingaAntigravity do
     end
   end
 
-  @doc "Reports normalized ACP `availableModels` to Minga when the host supports `report_models/2`."
+  @doc """
+  Reports Antigravity's models to Minga, one entry per model with the thinking levels it offers.
+
+  Takes the models as `agy models` lists them (`%{id, name}`) or as ACP `availableModels` maps (`"modelId"`, `"name"`). A host without `report_models/2` is left alone.
+  """
   @spec report_models([map()]) :: :ok
-  def report_models(available_models) when is_list(available_models) do
+  def report_models(models) when is_list(models) do
+    entries =
+      models
+      |> Enum.flat_map(&listed/1)
+      |> MingaAntigravity.Models.collapse()
+
+    with_reporter(:report_models, fn reporter ->
+      if entries != [],
+        do: apply(Minga.Extension.Providers, :report_models, [reporter, entries])
+    end)
+  end
+
+  @doc "Reports the provider as ready with `label`, such as one that says why no models were listed."
+  @spec report_ready(String.t()) :: :ok
+  def report_ready(label) when is_binary(label) do
+    with_reporter(:report_status, fn reporter ->
+      apply(Minga.Extension.Providers, :report_status, [reporter, {:ready, label}])
+    end)
+  end
+
+  @spec listed(term()) :: [MingaAntigravity.Models.listed()]
+  defp listed(%{id: id, name: name}) when is_binary(id) and is_binary(name),
+    do: [%{id: id, name: name}]
+
+  defp listed(model) when is_map(model), do: MingaAntigravity.Models.from_acp([model])
+  defp listed(_other), do: []
+
+  @spec with_reporter(atom(), (term() -> term())) :: :ok
+  defp with_reporter(function, fun) do
     if Code.ensure_loaded?(Minga.Extension.Supervisor) and
-         function_exported?(Minga.Extension.Providers, :report_models, 2) do
+         function_exported?(Minga.Extension.Providers, function, 2) do
       case :persistent_term.get({__MODULE__, :reporter}, nil) do
-        nil ->
-          :ok
-
-        reporter ->
-          models =
-            Enum.flat_map(available_models, fn
-              %{"modelId" => id} = m when is_binary(id) ->
-                [%{id: id, name: Map.get(m, "name", id)}]
-
-              %{id: id} = m when is_binary(id) ->
-                [%{id: id, name: Map.get(m, :name, id)}]
-
-              _other ->
-                []
-            end)
-
-          _ = apply(Minga.Extension.Providers, :report_models, [reporter, models])
-          :ok
+        nil -> :ok
+        reporter -> _ = fun.(reporter)
       end
-    else
-      :ok
     end
+
+    :ok
   end
 end
