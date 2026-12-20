@@ -173,15 +173,18 @@ defmodule MingaAntigravity.ProtocolTest do
                ]
              } = meta.question_args
 
-      assert %{"action" => "accept", "content" => %{"deploy_mode" => "blue_green"}} =
+      assert {:ok, %{"action" => "accept", "content" => %{"deploy_mode" => "blue_green"}}} =
                Protocol.encode_elicitation_outcome(
                  {:answered,
                   [%{header: "Deploy mode", status: :answered, choices: ["Blue/Green"], text: ""}]},
                  meta
                )
 
-      assert %{"action" => "decline"} = Protocol.encode_elicitation_outcome(:declined, meta)
-      assert %{"action" => "cancel"} = Protocol.encode_elicitation_outcome(:cancelled, meta)
+      assert {:ok, %{"action" => "decline"}} =
+               Protocol.encode_elicitation_outcome(:declined, meta)
+
+      assert {:ok, %{"action" => "cancel"}} =
+               Protocol.encode_elicitation_outcome(:cancelled, meta)
     end
 
     test "decodes enum, multi-select anyOf/enum, boolean, and folds companion other field" do
@@ -232,29 +235,45 @@ defmodule MingaAntigravity.ProtocolTest do
       assert features_q["multi_select"] == true
       assert Enum.map(tags_q["options"], & &1["label"]) == ["v1", "beta"]
 
-      assert %{
-               "action" => "accept",
-               "content" => %{
-                 "env_other" => "staging",
-                 "confirm" => true,
-                 "features" => ["auth", "billing", "search"]
-               }
-             } =
+      assert {:ok,
+              %{
+                "action" => "accept",
+                "content" => %{
+                  "env" => "dev",
+                  "confirm" => true,
+                  "features" => ["auth", "billing"]
+                }
+              }} =
                Protocol.encode_elicitation_outcome(
                  {:answered,
                   [
-                    %{header: "env", status: :answered, choices: [], text: "staging"},
-                    %{header: "Confirm", status: :answered, choices: ["Yes"], text: ""},
-                    %{
-                      header: "Features",
-                      status: :answered,
-                      choices: ["Auth", "Billing"],
-                      text: "search"
-                    },
+                    answered("env", ["dev"]),
+                    answered("Confirm", ["Yes"]),
+                    answered("Features", ["Auth", "Billing"]),
                     %{header: "Tags", status: :not_answered}
                   ]},
                  meta
                )
+
+      for {answer, explanation} <- [
+            {%{header: "env", status: :not_answered}, "required elicitation property env"},
+            {answered("env", [], "staging"), "required elicitation property env"},
+            {answered("env", ["staging"]), "unknown option label"}
+          ] do
+        assert {:error, reason} =
+                 Protocol.encode_elicitation_outcome(
+                   {:answered,
+                    [
+                      answer,
+                      answered("Confirm", ["Yes"]),
+                      answered("Features", ["Auth", "Billing"]),
+                      %{header: "Tags", status: :not_answered}
+                    ]},
+                   meta
+                 )
+
+        assert reason =~ explanation
+      end
     end
 
     test "folds single companion field named other" do
@@ -271,9 +290,8 @@ defmodule MingaAntigravity.ProtocolTest do
       }
 
       assert {:ok, meta} = Protocol.decode_elicitation(params)
-      assert [%{name: "color", other_field: "other"}] = meta.fields
 
-      assert %{"action" => "accept", "content" => %{"other" => "green"}} =
+      assert {:ok, %{"action" => "accept", "content" => %{"other" => "green"}}} =
                Protocol.encode_elicitation_outcome(
                  {:answered, [%{header: "color", status: :answered, choices: [], text: "green"}]},
                  meta
@@ -296,10 +314,11 @@ defmodule MingaAntigravity.ProtocolTest do
       assert meta.mode == :legacy
       assert %{"prompt" => "How many replicas?", "choices" => []} = meta.question_args
 
-      assert %{"action" => "accept", "content" => %{"replicas" => 3}} =
+      assert {:ok, %{"action" => "accept", "content" => %{"replicas" => 3}}} =
                Protocol.encode_elicitation_outcome({:answered, "3"}, meta)
 
-      assert %{"action" => "cancel"} = Protocol.encode_elicitation_outcome(:cancelled, meta)
+      assert {:ok, %{"action" => "cancel"}} =
+               Protocol.encode_elicitation_outcome(:cancelled, meta)
     end
 
     test "sanitizes control characters, newlines in single-line fields, duplicates, and byte limits" do
@@ -382,43 +401,34 @@ defmodule MingaAntigravity.ProtocolTest do
                })
     end
 
-    test "handles legacy multi-select array, legacy companion other field, empty option fallback, and typed coercion" do
-      assert {:ok, arr_meta} =
-               Protocol.decode_elicitation(%{
-                 "mode" => "form",
-                 "message" => "Pick tags",
-                 "requestedSchema" => %{
-                   "type" => "object",
-                   "properties" => %{
-                     "tags" => %{"type" => "array", "items" => %{"enum" => ["only"]}}
-                   }
-                 }
+    test "legacy scalar and array enums reject text outside their options" do
+      for {schema, accepted} <- [
+            {%{"type" => "string", "enum" => ["only"]}, "only"},
+            {%{"type" => "array", "items" => %{"enum" => ["only"]}}, ["only"]}
+          ] do
+        assert {:ok, meta} = decode_form(%{"value" => schema})
+        assert meta.mode == :legacy
+
+        assert {:ok, %{"action" => "accept", "content" => %{"value" => ^accepted}}} =
+                 Protocol.encode_elicitation_outcome({:answered, "only"}, meta)
+
+        assert {:error, reason} = Protocol.encode_elicitation_outcome({:answered, "custom"}, meta)
+        assert reason =~ "allowed option"
+      end
+    end
+
+    test "legacy text can use an optional companion instead of an optional enum" do
+      assert {:ok, meta} =
+               decode_form(%{
+                 "mode" => %{"type" => "string", "enum" => ["fast"]},
+                 "mode_other" => %{"type" => "string"}
                })
 
-      assert arr_meta.mode == :legacy
+      assert {:ok, %{"action" => "accept", "content" => %{"mode_other" => "custom"}}} =
+               Protocol.encode_elicitation_outcome({:answered, "custom"}, meta)
+    end
 
-      assert %{"action" => "accept", "content" => %{"tags" => ["only"]}} =
-               Protocol.encode_elicitation_outcome({:answered, "only"}, arr_meta)
-
-      assert %{"action" => "accept", "content" => %{"tags" => ["custom"]}} =
-               Protocol.encode_elicitation_outcome({:answered, "custom"}, arr_meta)
-
-      assert {:ok, other_meta} =
-               Protocol.decode_elicitation(%{
-                 "mode" => "form",
-                 "message" => "Pick mode",
-                 "requestedSchema" => %{
-                   "type" => "object",
-                   "properties" => %{
-                     "mode" => %{"type" => "string", "enum" => ["fast"]},
-                     "mode_other" => %{"type" => "string"}
-                   }
-                 }
-               })
-
-      assert %{"action" => "accept", "content" => %{"mode_other" => "custom"}} =
-               Protocol.encode_elicitation_outcome({:answered, "custom"}, other_meta)
-
+    test "typed text must coerce to a value allowed by the schema" do
       assert {:ok, typed_meta} =
                Protocol.decode_elicitation(%{
                  "mode" => "form",
@@ -441,16 +451,29 @@ defmodule MingaAntigravity.ProtocolTest do
       assert %{"questions" => [enable_q, _retries]} = typed_meta.question_args
       assert enable_q["header"] == "enable"
 
-      assert %{"action" => "accept", "content" => %{"retries" => 5, "enable" => true}} =
+      assert {:ok, %{"action" => "accept", "content" => %{"retries" => 2, "enable" => true}}} =
                Protocol.encode_elicitation_outcome(
-                 {:answered,
-                  [
-                    %{header: "enable", status: :answered, choices: [], text: "yes"},
-                    %{header: "retries", status: :answered, choices: [], text: "5"}
-                  ]},
+                 {:answered, [answered("enable", [], "yes"), answered("retries", [], "2")]},
                  typed_meta
                )
 
+      for {enable, retries, explanation} <- [
+            {"yes", "5", "not an allowed option"},
+            {"yes", "2.5", "type integer"},
+            {"maybe", "2", "type boolean"}
+          ] do
+        assert {:error, reason} =
+                 Protocol.encode_elicitation_outcome(
+                   {:answered,
+                    [answered("enable", [], enable), answered("retries", [], retries)]},
+                   typed_meta
+                 )
+
+        assert reason =~ explanation
+      end
+    end
+
+    test "uses unique fallback labels for empty titled scalar choices" do
       assert {:ok, empty_meta} =
                Protocol.decode_elicitation(%{
                  "mode" => "form",
@@ -461,7 +484,7 @@ defmodule MingaAntigravity.ProtocolTest do
                      "choice" => %{
                        "oneOf" => [
                          %{"const" => "", "title" => ""},
-                         %{"const" => %{"x" => 1}, "title" => "  "}
+                         %{"const" => " ", "title" => "  "}
                        ]
                      }
                    }
@@ -472,5 +495,160 @@ defmodule MingaAntigravity.ProtocolTest do
       assert opt1["label"] == "Option"
       assert opt2["label"] == "Option (2)"
     end
+
+    test "validates matching numeric and string bounds after legacy text coercion" do
+      for {schema, cases} <- [
+            {%{"type" => "string", "minLength" => 2, "maxLength" => 3},
+             [{"e\u0301", {:ok, "e\u0301"}}, {"é", "minLength"}, {"éééé", "maxLength"}]},
+            {%{"type" => "integer", "minimum" => 1, "maximum" => 3},
+             [
+               {"1", {:ok, 1}},
+               {"3", {:ok, 3}},
+               {"0", "minimum"},
+               {"4", "maximum"},
+               {"3x", "integer"}
+             ]},
+            {%{"type" => "number", "minimum" => 0.5, "maximum" => 1.5},
+             [{"1.5", {:ok, 1.5}}, {"0.4", "minimum"}, {"1.6", "maximum"}, {"1.5x", "number"}]}
+          ] do
+        assert {:ok, meta} = decode_form(%{"value" => schema})
+
+        for {text, expected} <- cases do
+          result = Protocol.encode_elicitation_outcome({:answered, text}, meta)
+
+          case expected do
+            {:ok, value} ->
+              assert {:ok, %{"content" => %{"value" => ^value}}} = result
+
+            keyword ->
+              assert {:error, reason} = result
+              assert reason =~ keyword
+          end
+        end
+      end
+    end
+
+    test "validates structured array bounds, item constraints, and actual option values" do
+      assert {:ok, meta} =
+               decode_form(%{
+                 "features" => %{
+                   "type" => "array",
+                   "minItems" => 2,
+                   "maxItems" => 2,
+                   "uniqueItems" => true,
+                   "items" => %{
+                     "type" => "string",
+                     "minLength" => 2,
+                     "anyOf" => [
+                       %{"const" => "auth", "title" => "Auth"},
+                       %{"const" => "auth", "title" => "Auth alias"},
+                       %{"const" => "billing", "title" => "Billing"},
+                       %{"const" => "x", "title" => "Short"}
+                     ]
+                   }
+                 }
+               })
+
+      assert {:ok, %{"content" => %{"features" => ["auth", "billing"]}}} =
+               Protocol.encode_elicitation_outcome(
+                 {:answered, [answered("features", ["Auth", "Billing"])]},
+                 meta
+               )
+
+      for {choices, text, explanation} <- [
+            {["Auth"], "", "minItems"},
+            {["Auth", "Auth alias", "Billing"], "", "maxItems"},
+            {["Auth", "Auth alias"], "", "uniqueItems"},
+            {["Auth", "Short"], "", "array item value violates minLength"},
+            {["Auth"], "search", "array item value is not an allowed option"},
+            {["Auth", "billing"], "", "unknown option label"}
+          ] do
+        assert {:error, reason} =
+                 Protocol.encode_elicitation_outcome(
+                   {:answered, [answered("features", choices, text)]},
+                   meta
+                 )
+
+        assert reason =~ explanation
+      end
+    end
+
+    test "validates both the required array and the folded companion when supplied together" do
+      assert {:ok, meta} =
+               decode_form(
+                 %{
+                   "features" => %{
+                     "type" => "array",
+                     "items" => %{"enum" => ["auth", "billing"]}
+                   },
+                   "features_other" => %{"type" => "string", "minLength" => 2, "maxLength" => 6}
+                 },
+                 %{"required" => ["features"], "additionalProperties" => false}
+               )
+
+      assert {:ok, %{"content" => %{"features" => ["auth"], "features_other" => "search"}}} =
+               Protocol.encode_elicitation_outcome(
+                 {:answered, [answered("features", ["auth"], "search")]},
+                 meta
+               )
+
+      for {choices, text, explanation} <- [
+            {[], "search", "required elicitation property features"},
+            {["auth"], "s", "features_other: value violates minLength"},
+            {["auth"], "searching", "features_other: value violates maxLength"}
+          ] do
+        assert {:error, reason} =
+                 Protocol.encode_elicitation_outcome(
+                   {:answered, [answered("features", choices, text)]},
+                   meta
+                 )
+
+        assert reason =~ explanation
+      end
+
+      assert {:error, "Invalid Minga elicitation outcome"} =
+               Protocol.encode_elicitation_outcome({:answered, []}, meta)
+    end
+
+    test "rejects malformed and unsupported validation rather than dropping it" do
+      for {schema, property, explanation} <- [
+            {%{"type" => "array"}, %{"type" => "boolean"}, "type must be object"},
+            {%{"required" => ["unknown"]}, %{"type" => "boolean"}, "required"},
+            {%{"required" => "value"}, %{"type" => "boolean"}, "required"},
+            {%{"minProperties" => 1}, %{"type" => "boolean"},
+             ~s(unsupported schema keyword "minProperties")},
+            {%{}, %{"type" => "string", "format" => "email"},
+             ~s(unsupported schema keyword "format")},
+            {%{}, %{"type" => "string", "pattern" => "^a"},
+             ~s(unsupported schema keyword "pattern")},
+            {%{}, %{"type" => "string", "minLength" => -1}, "invalid minLength"},
+            {%{}, %{"type" => "integer", "minimum" => 5, "maximum" => 1},
+             "minimum cannot exceed maximum"},
+            {%{}, %{"type" => "string", "enum" => []}, "enum must be a non-empty list"},
+            {%{}, %{"type" => "boolean", "enum" => "not a list"},
+             "enum must be a non-empty list"},
+            {%{}, %{"type" => "array", "items" => %{"type" => "string"}},
+             "items must define enum or anyOf"},
+            {%{}, %{"type" => "array", "items" => %{"enum" => ["x"], "pattern" => "^x"}},
+             ~s(unsupported schema keyword "pattern")},
+            {%{}, %{"oneOf" => [%{"const" => "x", "title" => "X", "not" => %{"const" => "x"}}]},
+             ~s(unsupported schema keyword "not")},
+            {%{}, %{"oneOf" => [%{"const" => %{"x" => 1}, "title" => "X"}]}, "non-scalar"},
+            {%{},
+             %{"type" => "array", "items" => %{"anyOf" => [%{"const" => ["x"], "title" => "X"}]}},
+             "non-scalar"}
+          ] do
+        assert {:error, reason} = decode_form(%{"value" => property}, schema)
+        assert reason =~ explanation
+      end
+    end
   end
+
+  defp decode_form(properties, schema_overrides \\ %{}) do
+    schema = Map.merge(%{"type" => "object", "properties" => properties}, schema_overrides)
+    Protocol.decode_elicitation(%{"requestedSchema" => schema})
+  end
+
+  defp answered(header, choices, text \\ ""),
+    do: %{header: header, status: :answered, choices: choices, text: text}
 end

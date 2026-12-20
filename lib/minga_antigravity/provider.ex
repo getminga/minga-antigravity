@@ -247,23 +247,13 @@ defmodule MingaAntigravity.Provider do
   def handle_call({:abort, request_id}, _from, %{active_request_id: request_id} = state) do
     state = cancel_pending_questions(state)
 
-    {state, cancelling} =
-      if is_binary(state.acp_session_id) and is_port(state.port) do
-        next_state =
-          send_notification(
-            state,
-            "session/cancel",
-            Protocol.session_cancel_params(state.acp_session_id)
-          )
+    cancelling =
+      case send_session_cancel(state) do
+        :ok when state.active_prompt_rpc_id != nil ->
+          Map.put(state.cancelling_rpc_ids, state.active_prompt_rpc_id, true)
 
-        cancelling =
-          if state.active_prompt_rpc_id != nil,
-            do: Map.put(state.cancelling_rpc_ids, state.active_prompt_rpc_id, true),
-            else: state.cancelling_rpc_ids
-
-        {next_state, cancelling}
-      else
-        {state, state.cancelling_rpc_ids}
+        _other ->
+          state.cancelling_rpc_ids
       end
 
     state = %{
@@ -281,21 +271,8 @@ defmodule MingaAntigravity.Provider do
   def handle_call({:abort, _other_request_id}, _from, state), do: {:reply, :ok, state}
 
   def handle_call(:new_session, _from, state) do
-    state = cancel_idle_timer(state)
-
-    state =
-      if is_binary(state.active_request_id) and is_binary(state.acp_session_id) and
-           is_port(state.port) do
-        send_notification(
-          state,
-          "session/cancel",
-          Protocol.session_cancel_params(state.acp_session_id)
-        )
-      else
-        state
-      end
-
-    state = cancel_pending_questions(state)
+    state = state |> cancel_idle_timer() |> cancel_pending_questions()
+    if is_binary(state.active_request_id), do: send_session_cancel(state)
 
     state = %{
       state
@@ -312,21 +289,9 @@ defmodule MingaAntigravity.Provider do
         denied_tool_calls: %{}
     }
 
-    if is_port(state.port) do
-      state =
-        send_rpc(
-          state,
-          "session/new",
-          Protocol.session_new_params(state.workdir, mcp_servers_for_session(state)),
-          {:session_new, nil}
-        )
-
-      {:reply, :ok, state}
-    else
-      case ensure_subprocess_started(state) do
-        {:ok, state} -> {:reply, :ok, state}
-        {:error, reason} -> {:reply, {:error, reason}, state}
-      end
+    case start_fresh_session(state) do
+      {:ok, state} -> {:reply, :ok, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -448,8 +413,12 @@ defmodule MingaAntigravity.Provider do
   def handle_info({:question_response, tool_call_id, outcome}, state) do
     case Map.pop(state.pending_questions, tool_call_id) do
       {{rpc_id, meta}, rest} ->
-        result = Protocol.encode_elicitation_outcome(outcome, meta)
-        state = send_response(state, rpc_id, result)
+        state =
+          case Protocol.encode_elicitation_outcome(outcome, meta) do
+            {:ok, result} -> send_response(state, rpc_id, result)
+            {:error, reason} -> send_error_response(state, rpc_id, -32_000, reason)
+          end
+
         {:noreply, %{state | pending_questions: rest}}
 
       {nil, _rest} ->
@@ -876,28 +845,10 @@ defmodule MingaAntigravity.Provider do
     send_response(state, rpc_id, Protocol.permission_outcome(option_id))
   end
 
-  @spec handle_elicitation_request(state(), Protocol.rpc_id(), map()) :: state()
-  defp handle_elicitation_request(%{active_request_id: nil} = state, rpc_id, _params) do
-    send_response(state, rpc_id, %{"action" => "cancel"})
-  end
-
-  defp handle_elicitation_request(%{active_prompt_rpc_id: nil} = state, rpc_id, _params) do
-    send_response(state, rpc_id, %{"action" => "cancel"})
-  end
-
-  defp handle_elicitation_request(%{active_request_id: req_id} = state, rpc_id, params) do
+  @spec handle_elicitation_request(state(), Protocol.rpc_id(), term()) :: state()
+  defp handle_elicitation_request(state, rpc_id, params) do
     if question_events_supported?(state) do
-      case Protocol.decode_elicitation(params) do
-        {:ok, meta} ->
-          base_id = meta.tool_call_id || "elicit_#{rpc_id}"
-          call_id = unique_call_id(state.pending_questions, base_id)
-          event = build_question_request_event(state, call_id, meta.question_args)
-          emit(state, req_id, event)
-          %{state | pending_questions: Map.put(state.pending_questions, call_id, {rpc_id, meta})}
-
-        {:error, reason} ->
-          send_error_response(state, rpc_id, -32_602, reason)
-      end
+      handle_session_elicitation(state, rpc_id, params)
     else
       send_error_response(
         state,
@@ -908,20 +859,36 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
-  @spec unique_call_id(map(), String.t()) :: String.t()
-  defp unique_call_id(pending, base_id) do
-    if Map.has_key?(pending, base_id),
-      do: unique_call_id_suffix(pending, base_id, 2),
-      else: base_id
+  @spec handle_session_elicitation(state(), Protocol.rpc_id(), term()) :: state()
+  defp handle_session_elicitation(state, rpc_id, %{"sessionId" => sid} = params)
+       when is_binary(sid) and sid != "" and not is_map_key(params, "requestId") do
+    if sid == state.acp_session_id and is_binary(state.active_request_id) and
+         state.active_prompt_rpc_id != nil do
+      case Protocol.decode_elicitation(params) do
+        {:ok, meta} ->
+          base_id = meta.tool_call_id || "elicit_#{rpc_id}"
+
+          # ACP may reuse IDs after a turn ends. A late card reply must not resolve a newer question.
+          call_id = "#{base_id}:#{System.unique_integer([:positive, :monotonic])}"
+          event = build_question_request_event(state, call_id, meta.question_args)
+          emit(state, state.active_request_id, event)
+          %{state | pending_questions: Map.put(state.pending_questions, call_id, {rpc_id, meta})}
+
+        {:error, reason} ->
+          send_error_response(state, rpc_id, -32_602, reason)
+      end
+    else
+      send_response(state, rpc_id, %{"action" => "cancel"})
+    end
   end
 
-  @spec unique_call_id_suffix(map(), String.t(), pos_integer()) :: String.t()
-  defp unique_call_id_suffix(pending, base_id, n) do
-    candidate = "#{base_id}:#{n}"
-
-    if Map.has_key?(pending, candidate),
-      do: unique_call_id_suffix(pending, base_id, n + 1),
-      else: candidate
+  defp handle_session_elicitation(state, rpc_id, _params) do
+    send_error_response(
+      state,
+      rpc_id,
+      -32_602,
+      "Elicitation requires a non-empty sessionId and does not support requestId"
+    )
   end
 
   @spec cancel_pending_questions(state()) :: state()
@@ -1149,17 +1116,38 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
+  @spec start_fresh_session(state()) :: {:ok, state()} | {:error, term()}
+  defp start_fresh_session(%{port: port, next_id: id} = state) when is_port(port) do
+    params = Protocol.session_new_params(state.workdir, mcp_servers_for_session(state))
+
+    with :ok <- safe_port_command(port, Protocol.encode_request(id, "session/new", params)) do
+      {:ok, track_rpc(state, id, {:session_new, nil})}
+    end
+  end
+
+  defp start_fresh_session(state), do: ensure_subprocess_started(state)
+
   @spec send_rpc(state(), String.t(), map(), pending_rpc()) :: state()
   defp send_rpc(%{port: port, next_id: id} = state, method, params, pending) when is_port(port) do
     Port.command(port, Protocol.encode_request(id, method, params))
+    track_rpc(state, id, pending)
+  end
+
+  @spec track_rpc(state(), pos_integer(), pending_rpc()) :: state()
+  defp track_rpc(state, id, pending) do
     %{state | next_id: id + 1, pending_rpcs: Map.put(state.pending_rpcs, id, pending)}
   end
 
-  @spec send_notification(state(), String.t(), map()) :: state()
-  defp send_notification(%{port: port} = state, method, params) when is_port(port) do
-    Port.command(port, Protocol.encode_notification(method, params))
-    state
+  @spec send_session_cancel(state()) :: :ok | :not_sent | {:error, :port_closed}
+  defp send_session_cancel(%{port: port, acp_session_id: sid})
+       when is_port(port) and is_binary(sid) do
+    safe_port_command(
+      port,
+      Protocol.encode_notification("session/cancel", Protocol.session_cancel_params(sid))
+    )
   end
+
+  defp send_session_cancel(_state), do: :not_sent
 
   @spec send_response(state(), Protocol.rpc_id(), map()) :: state()
   defp send_response(%{port: port} = state, rpc_id, result) when is_port(port) do
@@ -1177,15 +1165,12 @@ defmodule MingaAntigravity.Provider do
 
   defp send_error_response(state, _rpc_id, _code, _message), do: state
 
-  @spec safe_port_command(port(), iodata()) :: :ok
+  @spec safe_port_command(port(), iodata()) :: :ok | {:error, :port_closed}
   defp safe_port_command(port, data) do
-    if Port.info(port) != nil do
-      Port.command(port, data)
-    end
-
+    Port.command(port, data)
     :ok
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> {:error, :port_closed}
   end
 
   @spec default_question_request_module() :: module()

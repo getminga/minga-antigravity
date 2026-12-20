@@ -48,15 +48,19 @@ defmodule MingaAntigravity.Protocol do
     [JSON.encode!(payload), "\n"]
   end
 
+  @typep value_schema :: %{type: String.t() | nil, constraints: map()}
+  @typep raw_option :: {term(), String.t(), String.t()}
+
   @type elicitation_field :: %{
           name: String.t(),
           header: String.t(),
           prompt: String.t(),
-          multi_select: boolean(),
+          required?: boolean(),
           options: [map()],
           value_by_label: %{String.t() => term()},
-          value_type: String.t(),
-          other_field: String.t() | nil
+          schema: value_schema(),
+          items: value_schema() | nil,
+          other_field: {String.t(), value_schema()} | nil
         }
 
   @type elicitation_meta :: %{
@@ -71,6 +75,7 @@ defmodule MingaAntigravity.Protocol do
   @prompt_limit 4_096
   @max_questions 4
   @max_options 8
+  @schema_annotations ~w(title description default examples deprecated readOnly writeOnly $comment)
 
   @doc "Encodes a JSON-RPC 2.0 response for a server-initiated request (such as `session/request_permission`)."
   @spec encode_response(rpc_id(), map()) :: iodata()
@@ -216,46 +221,32 @@ defmodule MingaAntigravity.Protocol do
 
   def decode_elicitation(_params), do: {:error, "Elicitation params must be an object"}
 
-  @doc "Encodes a Minga question outcome into an ACP `elicitation/create` result."
-  @spec encode_elicitation_outcome(term(), elicitation_meta()) :: map()
-  def encode_elicitation_outcome(:declined, _meta), do: %{"action" => "decline"}
-  def encode_elicitation_outcome(:cancelled, _meta), do: %{"action" => "cancel"}
+  @doc "Encodes and validates a Minga question outcome against the requested ACP form."
+  @spec encode_elicitation_outcome(term(), elicitation_meta()) ::
+          {:ok, map()} | {:error, String.t()}
+  def encode_elicitation_outcome(:declined, _meta), do: {:ok, %{"action" => "decline"}}
+  def encode_elicitation_outcome(:cancelled, _meta), do: {:ok, %{"action" => "cancel"}}
 
   def encode_elicitation_outcome({:answered, answer}, %{mode: :legacy, fields: [field]})
       when is_binary(answer) do
     content =
       case Map.fetch(field.value_by_label, answer) do
-        {:ok, mapped} ->
-          value = if field.multi_select, do: [mapped], else: mapped
-          %{field.name => value}
-
-        :error ->
-          cond do
-            is_binary(field.other_field) ->
-              %{field.other_field => answer}
-
-            field.multi_select ->
-              %{field.name => [answer]}
-
-            true ->
-              %{field.name => coerce_scalar(answer, field.value_type)}
-          end
+        {:ok, value} -> %{field.name => if(field.items, do: [value], else: value)}
+        :error -> put_text_answer(field, answer, %{})
       end
 
-    %{"action" => "accept", "content" => content}
+    accept_content(content, [field])
   end
 
   def encode_elicitation_outcome({:answered, answers}, %{mode: :structured, fields: fields})
-      when is_list(answers) do
-    content =
-      fields
-      |> Enum.zip(answers)
-      |> Enum.reduce(%{}, &put_structured_answer/2)
-
-    %{"action" => "accept", "content" => content}
+      when is_list(answers) and length(answers) == length(fields) do
+    with {:ok, content} <- assemble_structured_content(fields, answers, %{}) do
+      accept_content(content, fields)
+    end
   end
 
-  def encode_elicitation_outcome(_other, _meta), do: %{"action" => "cancel"}
+  def encode_elicitation_outcome(_outcome, _meta),
+    do: {:error, "Invalid Minga elicitation outcome"}
 
   @doc "Builds a `session/request_permission` response selecting an `optionId`."
   @spec permission_outcome(String.t()) :: map()
@@ -403,21 +394,17 @@ defmodule MingaAntigravity.Protocol do
           {:ok, elicitation_meta()} | {:error, String.t()}
   defp build_elicitation_meta(params, schema, props) do
     message = Map.get(params, "message", "")
-    required = schema |> Map.get("required", []) |> normalize_required(props)
-    required_set = MapSet.new(required)
 
-    ordered_keys =
-      required ++ (props |> Map.keys() |> Enum.reject(&(&1 in required_set)) |> Enum.sort())
-
-    tool_call_id =
-      case Map.get(params, "toolCallId") do
-        id when is_binary(id) and id != "" -> id
-        _other -> nil
-      end
-
-    with {:ok, raw_fields} <- parse_elicitation_fields(ordered_keys, props, message),
-         fields <- fold_other_fields(raw_fields, required_set),
+    with {:ok, required} <- validate_form_schema(schema, props),
+         {:ok, raw_fields} <- parse_elicitation_fields(props, required, message),
+         fields <- fold_other_fields(raw_fields),
          {:ok, mode, question_args} <- to_question_args(fields) do
+      tool_call_id =
+        case Map.get(params, "toolCallId") do
+          id when is_binary(id) and id != "" -> id
+          _other -> nil
+        end
+
       {:ok,
        %{
          tool_call_id: tool_call_id,
@@ -428,22 +415,41 @@ defmodule MingaAntigravity.Protocol do
     end
   end
 
-  @spec normalize_required(term(), map()) :: [String.t()]
-  defp normalize_required(list, props) when is_list(list) do
-    list
-    |> Enum.filter(&(is_binary(&1) and Map.has_key?(props, &1)))
-    |> Enum.uniq()
+  @spec validate_form_schema(map(), map()) :: {:ok, [String.t()]} | {:error, String.t()}
+  defp validate_form_schema(schema, props) do
+    required = Map.get(schema, "required", [])
+
+    with :ok <- allow_schema_keys(schema, ~w(type properties required additionalProperties)) do
+      cond do
+        Map.get(schema, "type", "object") != "object" ->
+          {:error, "Elicitation requestedSchema type must be object"}
+
+        not is_boolean(Map.get(schema, "additionalProperties", true)) ->
+          {:error, "Elicitation additionalProperties must be a boolean"}
+
+        map_size(props) > 2 * @max_questions ->
+          {:error, "Elicitation has too many properties"}
+
+        not is_list(required) or
+          not Enum.all?(required, &(is_binary(&1) and Map.has_key?(props, &1))) or
+            Enum.uniq(required) != required ->
+          {:error, "Elicitation required must list distinct defined property names"}
+
+        true ->
+          {:ok, required}
+      end
+    end
   end
 
-  defp normalize_required(_other, _props), do: []
-
-  @spec parse_elicitation_fields([String.t()], map(), String.t()) ::
+  @spec parse_elicitation_fields(map(), [String.t()], String.t()) ::
           {:ok, [elicitation_field()]} | {:error, String.t()}
-  defp parse_elicitation_fields(keys, props, message) do
-    Enum.reduce_while(keys, {:ok, []}, fn name, {:ok, acc} ->
+  defp parse_elicitation_fields(props, required, message) do
+    optional = props |> Map.keys() |> Enum.reject(&(&1 in required)) |> Enum.sort()
+
+    Enum.reduce_while(required ++ optional, {:ok, []}, fn name, {:ok, acc} ->
       prop = Map.fetch!(props, name)
 
-      case parse_elicitation_field(name, prop, message) do
+      case parse_elicitation_field(name, prop, message, name in required) do
         {:ok, field} -> {:cont, {:ok, [field | acc]}}
         {:error, _reason} = error -> {:halt, error}
       end
@@ -454,9 +460,10 @@ defmodule MingaAntigravity.Protocol do
     end
   end
 
-  @spec parse_elicitation_field(String.t(), term(), String.t()) ::
+  @spec parse_elicitation_field(term(), term(), String.t(), boolean()) ::
           {:ok, elicitation_field()} | {:error, String.t()}
-  defp parse_elicitation_field(name, prop, message) when is_map(prop) do
+  defp parse_elicitation_field(name, prop, message, required?)
+       when is_binary(name) and is_map(prop) do
     header =
       single_line_text(
         first_present([Map.get(prop, "title"), humanize_name(name)]),
@@ -471,108 +478,230 @@ defmodule MingaAntigravity.Protocol do
         header
       )
 
-    default = Map.get(prop, "default")
+    case parse_property(prop) do
+      {:ok, schema, items, raw_options} ->
+        {options, value_by_label} =
+          build_options(raw_options, not is_nil(items), Map.get(prop, "default"))
 
-    case classify_property(prop) do
-      {:ok, multi_select, raw_options, value_type} ->
-        if length(raw_options) > @max_options do
-          {:error, "Elicitation property #{name} has more than #{@max_options} options"}
-        else
-          {options, value_by_label} = build_options(raw_options, multi_select, default)
+        {:ok,
+         %{
+           name: name,
+           header: header,
+           prompt: prompt,
+           required?: required?,
+           options: options,
+           value_by_label: value_by_label,
+           schema: schema,
+           items: items,
+           other_field: nil
+         }}
 
-          {:ok,
-           %{
-             name: name,
-             header: header,
-             prompt: prompt,
-             multi_select: multi_select,
-             options: options,
-             value_by_label: value_by_label,
-             value_type: value_type,
-             other_field: nil
-           }}
-        end
-
-      {:error, _reason} = error ->
-        {:error, "Elicitation property #{name}: #{elem(error, 1)}"}
+      {:error, reason} ->
+        {:error, "Elicitation property #{name}: #{reason}"}
     end
   end
 
-  defp parse_elicitation_field(name, _prop, _message),
+  defp parse_elicitation_field(name, _prop, _message, _required?) when is_binary(name),
     do: {:error, "Elicitation property #{name} must be an object"}
 
-  @spec classify_property(map()) ::
-          {:ok, boolean(), [{term(), String.t(), String.t()}], String.t()} | {:error, String.t()}
-  defp classify_property(%{"oneOf" => entries} = prop) when is_list(entries) do
-    with {:ok, options} <- parse_titled_options(entries) do
-      {:ok, false, options, Map.get(prop, "type", "string")}
+  defp parse_elicitation_field(_name, _prop, _message, _required?),
+    do: {:error, "Elicitation property names must be strings"}
+
+  @spec parse_property(map()) ::
+          {:ok, value_schema(), value_schema() | nil, [raw_option()]} | {:error, String.t()}
+  defp parse_property(%{"type" => "array"} = prop) do
+    with {:ok, schema} <- parse_value_schema(prop, "array", ["items"]),
+         {:ok, items, [_ | _] = options} <- parse_scalar_schema(Map.get(prop, "items"), "anyOf") do
+      {:ok, schema, items, options}
+    else
+      {:ok, _items, []} -> {:error, "array items must define enum or anyOf options"}
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  defp classify_property(%{"enum" => values} = prop) when is_list(values) do
-    with {:ok, options} <- parse_enum_options(values) do
-      {:ok, false, options, Map.get(prop, "type", "string")}
+  defp parse_property(prop) do
+    with {:ok, schema, options} <- parse_scalar_schema(prop, "oneOf") do
+      options =
+        if schema.type == "boolean" and options == [], do: boolean_options(), else: options
+
+      {:ok, schema, nil, options}
     end
   end
 
-  defp classify_property(%{"type" => "array", "items" => %{"anyOf" => entries}})
-       when is_list(entries) do
-    with {:ok, options} <- parse_titled_options(entries) do
-      {:ok, true, options, "array"}
+  @spec parse_scalar_schema(term(), String.t()) ::
+          {:ok, value_schema(), [raw_option()]} | {:error, String.t()}
+  defp parse_scalar_schema(prop, titled_key) when is_map(prop) do
+    type = Map.get(prop, "type")
+    choice? = Map.has_key?(prop, "enum") or Map.has_key?(prop, titled_key)
+
+    cond do
+      type in ["string", "number", "integer", "boolean"] or
+          (choice? and (type == "null" or not Map.has_key?(prop, "type"))) ->
+        with {:ok, schema} <- parse_value_schema(prop, type, ["enum", titled_key]),
+             {:ok, options} <- parse_choices(prop, titled_key, type) do
+          {:ok, schema, options}
+        end
+
+      not Map.has_key?(prop, "type") ->
+        with :ok <- allow_schema_keys(prop, []) do
+          {:error, "missing scalar schema type or options"}
+        end
+
+      true ->
+        {:error, "unsupported schema type #{inspect(type)}"}
     end
   end
 
-  defp classify_property(%{"type" => "array", "items" => %{"enum" => values}})
-       when is_list(values) do
-    with {:ok, options} <- parse_enum_options(values) do
-      {:ok, true, options, "array"}
-    end
-  end
+  defp parse_scalar_schema(_prop, _titled_key), do: {:error, "array items must be an object"}
 
-  defp classify_property(%{"type" => "boolean"}) do
-    {:ok, false, [{true, "Yes", ""}, {false, "No", ""}], "boolean"}
-  end
-
-  defp classify_property(%{"type" => type}) when type in ["string", "number", "integer"] do
-    {:ok, false, [], type}
-  end
-
-  defp classify_property(_prop), do: {:error, "unsupported schema type"}
-
-  @spec parse_enum_options([term()]) ::
-          {:ok, [{term(), String.t(), String.t()}]} | {:error, String.t()}
-  defp parse_enum_options(values) do
-    Enum.reduce_while(values, {:ok, []}, fn val, {:ok, acc} ->
-      if is_binary(val) or is_number(val) or is_boolean(val) or is_nil(val) do
-        {:cont, {:ok, [{val, to_string_safe(val), ""} | acc]}}
-      else
-        {:halt, {:error, "non-scalar enum option"}}
+  @spec parse_value_schema(map(), String.t() | nil, [String.t()]) ::
+          {:ok, value_schema()} | {:error, String.t()}
+  defp parse_value_schema(prop, type, shape_keys) do
+    constraint_keys =
+      case type do
+        "string" -> ~w(minLength maxLength)
+        type when type in ["number", "integer"] -> ~w(minimum maximum)
+        "array" -> ~w(minItems maxItems uniqueItems)
+        _other -> []
       end
-    end)
-    |> case do
-      {:ok, options} -> {:ok, Enum.reverse(options)}
-      error -> error
+
+    with :ok <- allow_schema_keys(prop, ["type"] ++ shape_keys ++ constraint_keys),
+         constraints <- Map.take(prop, constraint_keys),
+         :ok <- validate_constraints(constraints) do
+      {:ok, %{type: type, constraints: constraints}}
     end
   end
 
-  @spec parse_titled_options([term()]) ::
-          {:ok, [{term(), String.t(), String.t()}]} | {:error, String.t()}
-  defp parse_titled_options(entries) do
-    Enum.reduce_while(entries, {:ok, []}, fn
-      %{"const" => val, "title" => title} = entry, {:ok, acc} when is_binary(title) ->
-        desc = Map.get(entry, "description", "")
-        {:cont, {:ok, [{val, title, if(is_binary(desc), do: desc, else: "")} | acc]}}
+  @spec allow_schema_keys(map(), [String.t()]) :: :ok | {:error, String.t()}
+  defp allow_schema_keys(schema, keys) do
+    unsupported =
+      Enum.find(schema, fn {key, _value} -> key not in keys and key not in @schema_annotations end)
 
-      _other, _acc ->
-        {:halt, {:error, "invalid option entry"}}
-    end)
-    |> case do
-      {:ok, options} -> {:ok, Enum.reverse(options)}
-      error -> error
+    case unsupported do
+      nil -> :ok
+      {key, _value} -> {:error, "unsupported schema keyword #{inspect(key)}"}
     end
   end
 
-  @spec build_options([{term(), String.t(), String.t()}], boolean(), term()) ::
+  @spec validate_constraints(map()) :: :ok | {:error, String.t()}
+  defp validate_constraints(constraints) do
+    invalid =
+      Enum.find(constraints, fn
+        {"uniqueItems", value} -> not is_boolean(value)
+        {key, value} when key in ["minimum", "maximum"] -> not is_number(value)
+        {_key, value} -> not is_integer(value) or value < 0
+      end)
+
+    cond do
+      invalid ->
+        {key, _value} = invalid
+        {:error, "invalid #{key} constraint"}
+
+      reversed_bounds?(constraints, "minLength", "maxLength") ->
+        {:error, "minLength cannot exceed maxLength"}
+
+      reversed_bounds?(constraints, "minimum", "maximum") ->
+        {:error, "minimum cannot exceed maximum"}
+
+      reversed_bounds?(constraints, "minItems", "maxItems") ->
+        {:error, "minItems cannot exceed maxItems"}
+
+      true ->
+        :ok
+    end
+  end
+
+  @spec reversed_bounds?(map(), String.t(), String.t()) :: boolean()
+  defp reversed_bounds?(constraints, min_key, max_key) do
+    case constraints do
+      %{^min_key => min, ^max_key => max} -> min > max
+      _other -> false
+    end
+  end
+
+  @spec parse_choices(map(), String.t(), String.t() | nil) ::
+          {:ok, [raw_option()]} | {:error, String.t()}
+  defp parse_choices(prop, titled_key, type) do
+    case {Map.fetch(prop, "enum"), Map.fetch(prop, titled_key)} do
+      {{:ok, _values}, {:ok, _entries}} ->
+        {:error, "enum and #{titled_key} cannot be combined"}
+
+      {{:ok, values}, :error} ->
+        parse_options(values, "enum", type)
+
+      {:error, {:ok, entries}} ->
+        parse_options(entries, titled_key, type)
+
+      {:error, :error} ->
+        {:ok, []}
+    end
+  end
+
+  @spec parse_options(term(), String.t(), String.t() | nil) ::
+          {:ok, [raw_option()]} | {:error, String.t()}
+  defp parse_options(entries, key, type) when is_list(entries) and entries != [] do
+    if length(entries) > @max_options do
+      {:error, "#{key} has more than #{@max_options} options"}
+    else
+      Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, acc} ->
+        with {:ok, {value, _title, _description} = option} <- parse_option(entry, key),
+             :ok <- validate_option_type(value, type),
+             :ok <- validate_option_uniqueness(acc, value, key) do
+          {:cont, {:ok, [option | acc]}}
+        else
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+      |> case do
+        {:ok, options} -> {:ok, Enum.reverse(options)}
+        error -> error
+      end
+    end
+  end
+
+  defp parse_options(_entries, key, _type), do: {:error, "#{key} must be a non-empty list"}
+
+  @spec parse_option(term(), String.t()) :: {:ok, raw_option()} | {:error, String.t()}
+  defp parse_option(value, "enum") do
+    if value_of_type?(value, nil),
+      do: {:ok, {value, to_string_safe(value), ""}},
+      else: {:error, "non-scalar enum option"}
+  end
+
+  defp parse_option(%{"const" => value, "title" => title} = entry, key) when is_binary(title) do
+    with :ok <- allow_schema_keys(entry, ["const"]) do
+      description = Map.get(entry, "description", "")
+      {:ok, {value, title, if(is_binary(description), do: description, else: "")}}
+    else
+      {:error, reason} -> {:error, "#{key} option: #{reason}"}
+    end
+  end
+
+  defp parse_option(_entry, key), do: {:error, "invalid #{key} option entry"}
+
+  @spec validate_option_type(term(), String.t() | nil) :: :ok | {:error, String.t()}
+  defp validate_option_type(value, type) do
+    cond do
+      not value_of_type?(value, nil) -> {:error, "non-scalar option const"}
+      value_of_type?(value, type) -> :ok
+      true -> {:error, "option does not match schema type #{type}"}
+    end
+  end
+
+  @spec validate_option_uniqueness([raw_option()], term(), String.t()) ::
+          :ok | {:error, String.t()}
+  defp validate_option_uniqueness(options, value, "oneOf") do
+    if Enum.any?(options, fn {other, _title, _description} -> other == value end),
+      do: {:error, "oneOf option const values must be distinct"},
+      else: :ok
+  end
+
+  defp validate_option_uniqueness(_options, _value, _key), do: :ok
+
+  @spec boolean_options() :: [raw_option()]
+  defp boolean_options, do: [{true, "Yes", ""}, {false, "No", ""}]
+
+  @spec build_options([raw_option()], boolean(), term()) ::
           {[map()], %{String.t() => term()}}
   defp build_options(raw_options, multi_select, default) do
     {options, value_by_label, _used, _seen_rec?} =
@@ -625,20 +754,20 @@ defmodule MingaAntigravity.Protocol do
       else: candidate
   end
 
-  @spec fold_other_fields([elicitation_field()], MapSet.t(String.t())) :: [elicitation_field()]
-  defp fold_other_fields(fields, required_set) do
+  @spec fold_other_fields([elicitation_field()]) :: [elicitation_field()]
+  defp fold_other_fields(fields) do
     choice_names = for field <- fields, field.options != [], do: field.name
 
     {fields, consumed} =
       Enum.reduce(fields, {fields, MapSet.new()}, fn candidate, {acc, used} ->
-        if companion_other?(candidate, required_set) do
+        if companion_other?(candidate) do
           target_name = companion_target(candidate.name, choice_names)
 
           if target_name && not has_other_field?(acc, target_name) do
             updated =
               Enum.map(acc, fn field ->
                 if field.name == target_name,
-                  do: %{field | other_field: candidate.name},
+                  do: %{field | other_field: {candidate.name, candidate.schema}},
                   else: field
               end)
 
@@ -654,11 +783,9 @@ defmodule MingaAntigravity.Protocol do
     Enum.reject(fields, &MapSet.member?(consumed, &1.name))
   end
 
-  @spec companion_other?(elicitation_field(), MapSet.t(String.t())) :: boolean()
-  defp companion_other?(field, required_set) do
-    field.options == [] and field.value_type == "string" and
-      not MapSet.member?(required_set, field.name)
-  end
+  @spec companion_other?(elicitation_field()) :: boolean()
+  defp companion_other?(field),
+    do: field.options == [] and field.schema.type == "string" and not field.required?
 
   @spec companion_target(String.t(), [String.t()]) :: String.t() | nil
   defp companion_target("other", [single]), do: single
@@ -698,7 +825,7 @@ defmodule MingaAntigravity.Protocol do
           %{
             "header" => field.header,
             "prompt" => field.prompt,
-            "multi_select" => field.multi_select,
+            "multi_select" => not is_nil(field.items),
             "options" => field.options
           }
         end)
@@ -709,43 +836,214 @@ defmodule MingaAntigravity.Protocol do
     end
   end
 
-  @spec put_structured_answer({elicitation_field(), map()}, map()) :: map()
-  defp put_structured_answer({_field, %{status: :not_answered}}, content), do: content
+  @spec assemble_structured_content([elicitation_field()], [term()], map()) ::
+          {:ok, map()} | {:error, String.t()}
+  defp assemble_structured_content([], [], content), do: {:ok, content}
+
+  defp assemble_structured_content([field | fields], [answer | answers], content) do
+    case put_structured_answer(field, answer, content) do
+      {:ok, content} -> assemble_structured_content(fields, answers, content)
+      {:error, reason} -> {:error, "Invalid answer for #{field.name}: #{reason}"}
+    end
+  end
+
+  @spec put_structured_answer(elicitation_field(), term(), map()) ::
+          {:ok, map()} | {:error, String.t()}
+  defp put_structured_answer(_field, %{status: :not_answered}, content), do: {:ok, content}
+
+  defp put_structured_answer(field, %{status: :answered, choices: [], text: text}, content)
+       when is_binary(text) and text != "",
+       do: {:ok, put_text_answer(field, text, content)}
 
   defp put_structured_answer(
-         {%{multi_select: true} = field, %{choices: choices, text: text}},
+         %{items: %{}} = field,
+         %{status: :answered, choices: [_ | _] = choices, text: text},
+         content
+       )
+       when is_binary(text) do
+    with {:ok, values} <- selected_values(choices, field.value_by_label, []) do
+      content = Map.put(content, field.name, values)
+      {:ok, if(text == "", do: content, else: put_text_answer(field, text, content))}
+    end
+  end
+
+  defp put_structured_answer(
+         field,
+         %{status: :answered, choices: [label], text: ""},
          content
        ) do
-    values = Enum.map(choices, &Map.get(field.value_by_label, &1, &1))
+    case Map.fetch(field.value_by_label, label) do
+      {:ok, value} -> {:ok, Map.put(content, field.name, value)}
+      :error -> {:error, "unknown option label"}
+    end
+  end
+
+  defp put_structured_answer(_field, _answer, _content), do: {:error, "invalid answer shape"}
+
+  @spec selected_values([term()], map(), [term()]) :: {:ok, [term()]} | {:error, String.t()}
+  defp selected_values([], _values, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp selected_values([label | labels], value_by_label, acc) do
+    case Map.fetch(value_by_label, label) do
+      {:ok, value} -> selected_values(labels, value_by_label, [value | acc])
+      :error -> {:error, "unknown option label"}
+    end
+  end
+
+  @spec put_text_answer(elicitation_field(), String.t(), map()) :: map()
+  defp put_text_answer(%{other_field: {name, _schema}}, text, content),
+    do: Map.put(content, name, text)
+
+  defp put_text_answer(%{name: name, items: %{type: type}}, text, content) do
+    value = coerce_scalar(text, type)
+    Map.put(content, name, Map.get(content, name, []) ++ [value])
+  end
+
+  defp put_text_answer(%{name: name, schema: %{type: type}}, text, content),
+    do: Map.put(content, name, coerce_scalar(text, type))
+
+  @spec accept_content(map(), [elicitation_field()]) :: {:ok, map()} | {:error, String.t()}
+  defp accept_content(content, fields) do
+    result =
+      Enum.reduce_while(fields, :ok, fn field, :ok -> validate_field_content(field, content) end)
+
+    case result do
+      :ok -> {:ok, %{"action" => "accept", "content" => content}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @spec validate_field_content(elicitation_field(), map()) ::
+          {:cont, :ok} | {:halt, {:error, String.t()}}
+  defp validate_field_content(field, content) do
+    with :ok <- validate_main_answer(field, Map.fetch(content, field.name)),
+         :ok <- validate_other_answer(field.other_field, content) do
+      {:cont, :ok}
+    else
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
+
+  @spec validate_main_answer(elicitation_field(), {:ok, term()} | :error) ::
+          :ok | {:error, String.t()}
+  defp validate_main_answer(%{required?: true, name: name}, :error),
+    do: {:error, "Missing required elicitation property #{name}"}
+
+  defp validate_main_answer(_field, :error), do: :ok
+
+  defp validate_main_answer(field, {:ok, value}) do
+    with :ok <- validate_value(value, field.schema),
+         :ok <- validate_choices(value, field.items, field.value_by_label) do
+      :ok
+    else
+      {:error, reason} -> {:error, "Invalid answer for #{field.name}: #{reason}"}
+    end
+  end
+
+  @spec validate_other_answer({String.t(), value_schema()} | nil, map()) ::
+          :ok | {:error, String.t()}
+  defp validate_other_answer(nil, _content), do: :ok
+
+  defp validate_other_answer({name, schema}, content) do
+    case Map.fetch(content, name) do
+      :error ->
+        :ok
+
+      {:ok, value} ->
+        case validate_value(value, schema) do
+          :ok -> :ok
+          {:error, reason} -> {:error, "Invalid answer for #{name}: #{reason}"}
+        end
+    end
+  end
+
+  @spec validate_choices(term(), value_schema() | nil, map()) :: :ok | {:error, String.t()}
+  defp validate_choices(value, nil, value_by_label), do: validate_choice(value, value_by_label)
+
+  defp validate_choices(values, items, value_by_label) do
+    Enum.reduce_while(values, :ok, fn value, :ok ->
+      with :ok <- validate_value(value, items),
+           :ok <- validate_choice(value, value_by_label) do
+        {:cont, :ok}
+      else
+        {:error, reason} -> {:halt, {:error, "array item #{reason}"}}
+      end
+    end)
+  end
+
+  @spec validate_choice(term(), map()) :: :ok | {:error, String.t()}
+  defp validate_choice(value, value_by_label) do
+    if map_size(value_by_label) == 0 or
+         Enum.any?(value_by_label, fn {_label, allowed} -> allowed == value end),
+       do: :ok,
+       else: {:error, "value is not an allowed option"}
+  end
+
+  @spec validate_value(term(), value_schema()) :: :ok | {:error, String.t()}
+  defp validate_value(value, %{type: type, constraints: constraints}) do
+    if value_of_type?(value, type) do
+      validate_value_constraints(value, type, constraints)
+    else
+      {:error, "value must have type #{type}"}
+    end
+  end
+
+  @spec value_of_type?(term(), String.t() | nil) :: boolean()
+  defp value_of_type?(value, "string"), do: is_binary(value)
+  defp value_of_type?(value, "number"), do: is_number(value)
+
+  defp value_of_type?(value, "integer"),
+    do: is_integer(value) or (is_float(value) and trunc(value) == value)
+
+  defp value_of_type?(value, "boolean"), do: is_boolean(value)
+  defp value_of_type?(value, "null"), do: is_nil(value)
+  defp value_of_type?(value, "array"), do: is_list(value)
+
+  defp value_of_type?(value, nil),
+    do: is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value)
+
+  @spec validate_value_constraints(term(), String.t() | nil, map()) :: :ok | {:error, String.t()}
+  defp validate_value_constraints(_value, _type, constraints) when map_size(constraints) == 0,
+    do: :ok
+
+  defp validate_value_constraints(value, "string", constraints),
+    do: validate_bounds(codepoint_count(value, 0), constraints, "minLength", "maxLength")
+
+  defp validate_value_constraints(value, "array", constraints) do
+    with :ok <- validate_bounds(length(value), constraints, "minItems", "maxItems") do
+      if Map.get(constraints, "uniqueItems", false) and not unique_items?(value),
+        do: {:error, "value violates uniqueItems"},
+        else: :ok
+    end
+  end
+
+  defp validate_value_constraints(value, _type, constraints),
+    do: validate_bounds(value, constraints, "minimum", "maximum")
+
+  @spec validate_bounds(number(), map(), String.t(), String.t()) :: :ok | {:error, String.t()}
+  defp validate_bounds(value, constraints, min_key, max_key) do
+    min = Map.get(constraints, min_key)
+    max = Map.get(constraints, max_key)
 
     cond do
-      text != "" and is_binary(field.other_field) ->
-        content = if values != [], do: Map.put(content, field.name, values), else: content
-        Map.put(content, field.other_field, text)
-
-      text != "" ->
-        Map.put(content, field.name, values ++ [text])
-
-      true ->
-        Map.put(content, field.name, values)
+      not is_nil(min) and value < min -> {:error, "value violates #{min_key} (#{min})"}
+      not is_nil(max) and value > max -> {:error, "value violates #{max_key} (#{max})"}
+      true -> :ok
     end
   end
 
-  defp put_structured_answer({field, %{choices: [label], text: ""}}, content) do
-    Map.put(content, field.name, Map.get(field.value_by_label, label, label))
-  end
+  @spec codepoint_count(String.t(), non_neg_integer()) :: non_neg_integer()
+  defp codepoint_count(<<>>, count), do: count
+  defp codepoint_count(<<_::utf8, rest::binary>>, count), do: codepoint_count(rest, count + 1)
 
-  defp put_structured_answer({field, %{choices: [], text: text}}, content) when text != "" do
-    if is_binary(field.other_field) do
-      Map.put(content, field.other_field, text)
-    else
-      Map.put(content, field.name, coerce_scalar(text, field.value_type))
-    end
-  end
+  @spec unique_items?([term()]) :: boolean()
+  defp unique_items?([]), do: true
 
-  defp put_structured_answer({_field, _answer}, content), do: content
+  defp unique_items?([value | rest]),
+    do: not Enum.any?(rest, &(&1 == value)) and unique_items?(rest)
 
-  @spec coerce_scalar(String.t(), String.t()) :: String.t() | integer() | float() | boolean()
+  @spec coerce_scalar(String.t(), String.t() | nil) ::
+          String.t() | integer() | float() | boolean()
   defp coerce_scalar(text, "integer") do
     case Integer.parse(String.trim(text)) do
       {n, ""} -> n

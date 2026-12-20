@@ -82,6 +82,25 @@ defmodule MingaAntigravity.ProviderTest do
           "configOptions": config_options()
       }
 
+  def elicit(rpc_id, tool_call_id, **scope):
+      params = {
+          **scope,
+          "toolCallId": tool_call_id,
+          "mode": "form",
+          "message": "Choose target",
+          "requestedSchema": {
+              "type": "object",
+              "properties": {
+                  "target": {
+                      "type": "string",
+                      "title": "Target",
+                      "oneOf": [{"const": "a", "title": "Alpha"}, {"const": "b", "title": "Beta"}]
+                  }
+              }
+          }
+      }
+      print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": "elicitation/create", "params": params}), flush=True)
+
   for line in sys.stdin:
       line = line.strip()
       if not line:
@@ -108,6 +127,8 @@ defmodule MingaAntigravity.ProviderTest do
           session_counter += 1
           sid = f"sess-{session_counter}"
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
+      elif method == "session/cancel":
+          record_event({"method": method, "params": msg.get("params", {})})
       elif method == "session/resume":
           sid = msg["params"]["sessionId"]
           if sid == "missing-sess":
@@ -147,23 +168,31 @@ defmodule MingaAntigravity.ProviderTest do
               summary = ",".join(b.get("type", "?") for b in blocks)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{sid}:{summary}"}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
-          elif text == "ELICIT_QUESTION":
-              print(json.dumps({"jsonrpc": "2.0", "id": "el-1", "method": "elicitation/create", "params": {"sessionId": sid, "toolCallId": "q-tc-1", "mode": "form", "message": "Choose target", "requestedSchema": {"type": "object", "properties": {"target": {"type": "string", "title": "Target", "oneOf": [{"const": "a", "title": "Alpha"}, {"const": "b", "title": "Beta"}]}}}}}), flush=True)
-              resp = None
+          elif text in ("ELICIT_QUESTION", "ELICIT_SCOPE"):
+              if text == "ELICIT_SCOPE":
+                  elicit("el-old", "q-old", sessionId="sess-1")
+                  elicit("el-missing", "q-missing")
+                  elicit("el-invalid", "q-invalid", sessionId=42)
+                  elicit("el-request", "q-request", requestId=42)
+                  elicit("el-mixed", "q-mixed", sessionId=sid, requestId=42)
+
+              elicit("el-1", "q-tc-1", sessionId=sid)
               for rline in sys.stdin:
                   rline = rline.strip()
                   if not rline:
                       continue
                   candidate = json.loads(rline)
-                  if candidate.get("id") == "el-1":
-                      resp = candidate
-                      break
-              if resp is None:
+                  if candidate.get("method") == "session/cancel":
+                      record_event({"method": "session/cancel", "params": candidate["params"]})
+                  elif "result" in candidate or "error" in candidate:
+                      record_event({"method": "elicitation_response", "response": candidate})
+                      if candidate.get("id") == "el-1":
+                          break
+              else:
                   break
-              record_event({"method": "elicitation_response", "response": resp})
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
           elif text == "ELICIT_THEN_EXIT":
-              print(json.dumps({"jsonrpc": "2.0", "id": "el-exit", "method": "elicitation/create", "params": {"sessionId": sid, "toolCallId": "q-exit", "mode": "form", "message": "Choose target", "requestedSchema": {"type": "object", "properties": {"target": {"type": "string", "title": "Target", "oneOf": [{"const": "a", "title": "Alpha"}, {"const": "b", "title": "Beta"}]}}}}}), flush=True)
+              elicit("el-exit", "q-exit", sessionId=sid)
               sys.exit(2)
           elif text == "UNKNOWN_REQUEST":
               print(json.dumps({"jsonrpc": "2.0", "id": "unk-1", "method": "custom/unknown", "params": {}}), flush=True)
@@ -728,7 +757,7 @@ defmodule MingaAntigravity.ProviderTest do
 
     assert_receive {:agent_provider_event, "req-el-1",
                     %FakeQuestionRequest{
-                      tool_call_id: "q-tc-1",
+                      tool_call_id: call_id,
                       question: %{"questions" => [%{"header" => "Target"}]},
                       reply_to: reply_to
                     }},
@@ -736,7 +765,7 @@ defmodule MingaAntigravity.ProviderTest do
 
     send(
       reply_to,
-      {:question_response, "q-tc-1",
+      {:question_response, call_id,
        {:answered, [%{header: "Target", status: :answered, choices: ["Beta"], text: ""}]}}
     )
 
@@ -760,10 +789,10 @@ defmodule MingaAntigravity.ProviderTest do
              })
 
     assert_receive {:agent_provider_event, "req-el-2",
-                    %FakeQuestionRequest{tool_call_id: "q-tc-1"}},
+                    %FakeQuestionRequest{tool_call_id: call_id}},
                    2_000
 
-    send(pid, {:question_error, "q-tc-1", :question_interrupted})
+    send(pid, {:question_error, call_id, :question_interrupted})
     assert_receive {:agent_provider_event, "req-el-2", %Event.AgentEnd{}}, 2_000
     records = wait_for_records(record_file, 4)
     [_, el_resp2] = Enum.filter(records, &(&1["method"] == "elicitation_response"))
@@ -777,10 +806,10 @@ defmodule MingaAntigravity.ProviderTest do
              })
 
     assert_receive {:agent_provider_event, "req-el-3",
-                    %FakeQuestionRequest{tool_call_id: "q-tc-1"}},
+                    %FakeQuestionRequest{tool_call_id: call_id}},
                    2_000
 
-    send(pid, {:question_error, "q-tc-1", :no_question_driver})
+    send(pid, {:question_error, call_id, :no_question_driver})
     assert_receive {:agent_provider_event, "req-el-3", %Event.AgentEnd{}}, 2_000
     records = wait_for_records(record_file, 5)
     [_, _, el_resp3] = Enum.filter(records, &(&1["method"] == "elicitation_response"))
@@ -793,14 +822,113 @@ defmodule MingaAntigravity.ProviderTest do
                messages: [%{role: :user, content: "ELICIT_QUESTION"}]
              })
 
-    assert_receive {:agent_provider_event, "req-el-4",
-                    %FakeQuestionRequest{tool_call_id: "q-tc-1"}},
-                   2_000
+    assert_receive {:agent_provider_event, "req-el-4", %FakeQuestionRequest{}}, 2_000
 
     assert :ok = Provider.abort(pid, "req-el-4")
     records = wait_for_records(record_file, 6)
     [_, _, _, el_resp4] = Enum.filter(records, &(&1["method"] == "elicitation_response"))
     assert el_resp4["response"]["result"] == %{"action" => "cancel"}
+
+    GenServer.stop(pid)
+  end
+
+  test "returns a JSON-RPC error for a form answer outside the requested enum" do
+    {dir, record_file, wrapper} = recorded_mock_acp()
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        question_request_module: FakeQuestionRequest
+      )
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-invalid",
+               messages: [%{role: :user, content: "ELICIT_QUESTION"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-invalid",
+                    %FakeQuestionRequest{tool_call_id: call_id, reply_to: reply_to}},
+                   2_000
+
+    send(
+      reply_to,
+      {:question_response, call_id,
+       {:answered, [%{header: "Target", status: :answered, choices: ["Neither"], text: ""}]}}
+    )
+
+    assert_receive {:agent_provider_event, "req-invalid", %Event.AgentEnd{}}, 2_000
+
+    assert [_, %{"response" => %{"id" => "el-1", "error" => %{"code" => -32_000}} = response}] =
+             read_records(record_file)
+
+    refute Map.has_key?(response, "result")
+    GenServer.stop(pid)
+  end
+
+  test "new_session retires old questions and replies without disrupting the new prompt" do
+    {dir, record_file, wrapper} = recorded_mock_acp()
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        question_request_module: FakeQuestionRequest
+      )
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-retiring",
+               messages: [%{role: :user, content: "ELICIT_QUESTION"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-retiring",
+                    %FakeQuestionRequest{tool_call_id: retired_call}},
+                   2_000
+
+    assert :ok = Provider.new_session(pid)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-current",
+               messages: [%{role: :user, content: "ELICIT_SCOPE"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-current",
+                    %FakeQuestionRequest{tool_call_id: current_call, reply_to: reply_to}},
+                   2_000
+
+    refute_received {:agent_provider_event, "req-current", %FakeQuestionRequest{}}
+
+    send(
+      reply_to,
+      {:question_response, retired_call,
+       {:answered, [%{header: "Target", status: :answered, choices: ["Beta"], text: ""}]}}
+    )
+
+    send(reply_to, {:question_error, retired_call, :question_interrupted})
+    send(reply_to, {:question_response, current_call, :declined})
+    assert_receive {:agent_provider_event, "req-current", %Event.AgentEnd{}}, 2_000
+
+    assert [
+             %{"method" => "session/new"},
+             %{"response" => %{"id" => "el-1", "result" => %{"action" => "cancel"}}},
+             %{"method" => "session/cancel", "params" => %{"sessionId" => "sess-1"}},
+             %{"method" => "session/new"}
+             | scoped_responses
+           ] = read_records(record_file)
+
+    assert [
+             %{"id" => "el-old", "result" => %{"action" => "cancel"}},
+             %{"id" => "el-missing", "error" => %{"code" => -32_602}},
+             %{"id" => "el-invalid", "error" => %{"code" => -32_602}},
+             %{"id" => "el-request", "error" => %{"code" => -32_602}},
+             %{"id" => "el-mixed", "error" => %{"code" => -32_602}},
+             %{"id" => "el-1", "result" => %{"action" => "decline"}}
+           ] = Enum.map(scoped_responses, & &1["response"])
 
     GenServer.stop(pid)
   end
@@ -851,6 +979,41 @@ defmodule MingaAntigravity.ProviderTest do
     GenServer.stop(pid)
   end
 
+  test "abort succeeds and new_session reports an error when ACP closes before exit is handled" do
+    port = Port.open({:spawn_executable, System.find_executable("cat")}, [:binary])
+    Port.close(port)
+
+    # Model the call running before the provider consumes the port's exit status.
+    state = %{
+      port: port,
+      workdir: System.tmp_dir!(),
+      idle_timeout_ms: 0,
+      idle_timer_ref: nil,
+      next_id: 4,
+      pending_rpcs: %{3 => {:prompt, "req-closed"}},
+      acp_session_id: "sess-1",
+      active_request_id: "req-closed",
+      active_prompt_rpc_id: 3,
+      cancelling_rpc_ids: %{},
+      queued_prompt: nil,
+      pending_permissions: %{},
+      pending_questions: %{"q-tc-1" => {"el-1", %{}}},
+      resume_session_id: nil,
+      last_acp_session_id: "sess-1",
+      replaying?: false,
+      token_usage: nil,
+      denied_tool_calls: %{}
+    }
+
+    from = {self(), make_ref()}
+
+    assert {:reply, :ok, %{active_request_id: nil}} =
+             Provider.handle_call({:abort, "req-closed"}, from, state)
+
+    assert {:reply, {:error, :port_closed}, _state} =
+             Provider.handle_call(:new_session, from, state)
+  end
+
   test "exits cleanly without ArgumentError if agy acp dies while a question is pending" do
     Process.flag(:trap_exit, true)
     {dir, wrapper} = setup_mock_acp()
@@ -870,9 +1033,7 @@ defmodule MingaAntigravity.ProviderTest do
                messages: [%{role: :user, content: "ELICIT_THEN_EXIT"}]
              })
 
-    assert_receive {:agent_provider_event, "req-exit",
-                    %FakeQuestionRequest{tool_call_id: "q-exit"}},
-                   2_000
+    assert_receive {:agent_provider_event, "req-exit", %FakeQuestionRequest{}}, 2_000
 
     assert_receive {:agent_provider_event, "req-exit", %Event.Error{kind: :provider_error}}, 2_000
     assert_receive {:agent_provider_event, "req-exit", %Event.AgentEnd{}}, 2_000
