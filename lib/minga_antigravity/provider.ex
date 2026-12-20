@@ -9,6 +9,8 @@ defmodule MingaAntigravity.Provider do
 
   use GenServer
 
+  require Logger
+
   alias MingaAgent.Event
   alias MingaAgent.TurnUsage
   alias MingaAntigravity.IDEBackend
@@ -57,6 +59,8 @@ defmodule MingaAntigravity.Provider do
            active_prompt_rpc_id: Protocol.rpc_id() | nil,
            cancelling_rpc_ids: %{Protocol.rpc_id() => true},
            pending_permissions: %{String.t() => {Protocol.rpc_id(), [map()]}},
+           pending_questions: %{String.t() => {Protocol.rpc_id(), Protocol.elicitation_meta()}},
+           question_request_module: module() | nil,
            denied_tool_calls: %{String.t() => true},
            models: [map()],
            catalog: [Models.entry()],
@@ -188,6 +192,9 @@ defmodule MingaAntigravity.Provider do
       active_prompt_rpc_id: nil,
       cancelling_rpc_ids: %{},
       pending_permissions: %{},
+      pending_questions: %{},
+      question_request_module:
+        Keyword.get(opts, :question_request_module, default_question_request_module()),
       denied_tool_calls: %{},
       models: [],
       catalog: [],
@@ -238,6 +245,8 @@ defmodule MingaAntigravity.Provider do
   end
 
   def handle_call({:abort, request_id}, _from, %{active_request_id: request_id} = state) do
+    state = cancel_pending_questions(state)
+
     {state, cancelling} =
       if is_binary(state.acp_session_id) and is_port(state.port) do
         next_state =
@@ -285,6 +294,8 @@ defmodule MingaAntigravity.Provider do
       else
         state
       end
+
+    state = cancel_pending_questions(state)
 
     state = %{
       state
@@ -411,8 +422,9 @@ defmodule MingaAntigravity.Provider do
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
+    state = %{state | port: nil, os_pid: nil}
     state = fail_active_request(state, :provider_error, "agy acp exited with status #{status}")
-    {:stop, {:acp_exited, status}, %{state | port: nil, os_pid: nil}}
+    {:stop, {:acp_exited, status}, state}
   end
 
   def handle_info({:tool_approval_response, tool_call_id, decision}, state) do
@@ -427,6 +439,47 @@ defmodule MingaAntigravity.Provider do
             else: state.denied_tool_calls
 
         {:noreply, %{state | pending_permissions: rest, denied_tool_calls: denied}}
+
+      {nil, _rest} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:question_response, tool_call_id, outcome}, state) do
+    case Map.pop(state.pending_questions, tool_call_id) do
+      {{rpc_id, meta}, rest} ->
+        result = Protocol.encode_elicitation_outcome(outcome, meta)
+        state = send_response(state, rpc_id, result)
+        {:noreply, %{state | pending_questions: rest}}
+
+      {nil, _rest} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:question_error, tool_call_id, :question_interrupted}, state) do
+    case Map.pop(state.pending_questions, tool_call_id) do
+      {{rpc_id, _meta}, rest} ->
+        state = send_response(state, rpc_id, %{"action" => "cancel"})
+        {:noreply, %{state | pending_questions: rest}}
+
+      {nil, _rest} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:question_error, tool_call_id, reason}, state) do
+    case Map.pop(state.pending_questions, tool_call_id) do
+      {{rpc_id, _meta}, rest} ->
+        state =
+          send_error_response(
+            state,
+            rpc_id,
+            -32_000,
+            "Question could not be answered: #{inspect(reason)}"
+          )
+
+        {:noreply, %{state | pending_questions: rest}}
 
       {nil, _rest} ->
         {:noreply, state}
@@ -482,6 +535,13 @@ defmodule MingaAntigravity.Provider do
 
       {:request, rpc_id, "session/request_permission", params} ->
         handle_permission_request(state, rpc_id, params)
+
+      {:request, rpc_id, "elicitation/create", params} ->
+        handle_elicitation_request(state, rpc_id, params)
+
+      {:request, rpc_id, method, _params} ->
+        Logger.warning("[MingaAntigravity] Unhandled ACP request: #{method}")
+        send_error_response(state, rpc_id, -32_601, "Method not found: #{method}")
 
       _other ->
         state
@@ -816,8 +876,71 @@ defmodule MingaAntigravity.Provider do
     send_response(state, rpc_id, Protocol.permission_outcome(option_id))
   end
 
+  @spec handle_elicitation_request(state(), Protocol.rpc_id(), map()) :: state()
+  defp handle_elicitation_request(%{active_request_id: nil} = state, rpc_id, _params) do
+    send_response(state, rpc_id, %{"action" => "cancel"})
+  end
+
+  defp handle_elicitation_request(%{active_prompt_rpc_id: nil} = state, rpc_id, _params) do
+    send_response(state, rpc_id, %{"action" => "cancel"})
+  end
+
+  defp handle_elicitation_request(%{active_request_id: req_id} = state, rpc_id, params) do
+    if question_events_supported?(state) do
+      case Protocol.decode_elicitation(params) do
+        {:ok, meta} ->
+          base_id = meta.tool_call_id || "elicit_#{rpc_id}"
+          call_id = unique_call_id(state.pending_questions, base_id)
+          event = build_question_request_event(state, call_id, meta.question_args)
+          emit(state, req_id, event)
+          %{state | pending_questions: Map.put(state.pending_questions, call_id, {rpc_id, meta})}
+
+        {:error, reason} ->
+          send_error_response(state, rpc_id, -32_602, reason)
+      end
+    else
+      send_error_response(
+        state,
+        rpc_id,
+        -32_601,
+        "Interactive questions are not supported by this Minga version"
+      )
+    end
+  end
+
+  @spec unique_call_id(map(), String.t()) :: String.t()
+  defp unique_call_id(pending, base_id) do
+    if Map.has_key?(pending, base_id),
+      do: unique_call_id_suffix(pending, base_id, 2),
+      else: base_id
+  end
+
+  @spec unique_call_id_suffix(map(), String.t(), pos_integer()) :: String.t()
+  defp unique_call_id_suffix(pending, base_id, n) do
+    candidate = "#{base_id}:#{n}"
+
+    if Map.has_key?(pending, candidate),
+      do: unique_call_id_suffix(pending, base_id, n + 1),
+      else: candidate
+  end
+
+  @spec cancel_pending_questions(state()) :: state()
+  defp cancel_pending_questions(%{pending_questions: pending} = state)
+       when map_size(pending) == 0,
+       do: state
+
+  defp cancel_pending_questions(%{pending_questions: pending} = state) do
+    state =
+      Enum.reduce(pending, state, fn {_call_id, {rpc_id, _meta}}, acc ->
+        send_response(acc, rpc_id, %{"action" => "cancel"})
+      end)
+
+    %{state | pending_questions: %{}}
+  end
+
   @spec finish_prompt_turn(state(), String.t(), map()) :: state()
   defp finish_prompt_turn(state, req_id, result) do
+    state = cancel_pending_questions(state)
     usage = parse_usage(Map.get(result, "usage"))
     emit(state, req_id, %Event.AgentEnd{usage: usage})
 
@@ -833,6 +956,7 @@ defmodule MingaAntigravity.Provider do
 
   @spec fail_prompt_turn(state(), String.t(), Event.error_kind(), String.t()) :: state()
   defp fail_prompt_turn(state, req_id, kind, message) do
+    state = cancel_pending_questions(state)
     emit(state, req_id, %Event.Error{message: message, kind: kind, provider: "antigravity"})
 
     emit(state, req_id, %Event.AgentEnd{usage: nil})
@@ -1039,11 +1163,49 @@ defmodule MingaAntigravity.Provider do
 
   @spec send_response(state(), Protocol.rpc_id(), map()) :: state()
   defp send_response(%{port: port} = state, rpc_id, result) when is_port(port) do
-    Port.command(port, Protocol.encode_response(rpc_id, result))
+    safe_port_command(port, Protocol.encode_response(rpc_id, result))
     state
   end
 
-  @spec emit(state(), String.t(), Event.t()) :: :ok
+  defp send_response(state, _rpc_id, _result), do: state
+
+  @spec send_error_response(state(), Protocol.rpc_id(), integer(), String.t()) :: state()
+  defp send_error_response(%{port: port} = state, rpc_id, code, message) when is_port(port) do
+    safe_port_command(port, Protocol.encode_error_response(rpc_id, code, message))
+    state
+  end
+
+  defp send_error_response(state, _rpc_id, _code, _message), do: state
+
+  @spec safe_port_command(port(), iodata()) :: :ok
+  defp safe_port_command(port, data) do
+    if Port.info(port) != nil do
+      Port.command(port, data)
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @spec default_question_request_module() :: module()
+  defp default_question_request_module do
+    Module.concat([MingaAgent, Event, QuestionRequest])
+  end
+
+  @spec question_events_supported?(state()) :: boolean()
+  defp question_events_supported?(%{question_request_module: mod})
+       when is_atom(mod) and not is_nil(mod),
+       do: Code.ensure_loaded?(mod)
+
+  defp question_events_supported?(_state), do: false
+
+  @spec build_question_request_event(state(), String.t(), map()) :: struct()
+  defp build_question_request_event(%{question_request_module: mod}, call_id, question_args) do
+    struct!(mod, tool_call_id: call_id, question: question_args, reply_to: self())
+  end
+
+  @spec emit(state(), String.t(), Event.t() | struct()) :: :ok
   defp emit(%{subscriber: subscriber}, request_id, event) do
     send(subscriber, {:agent_provider_event, request_id, event})
     :ok
@@ -1100,7 +1262,11 @@ defmodule MingaAntigravity.Provider do
     case open_port(state.binary, state.args, state.workdir) do
       {:ok, port} ->
         state = %{state | port: port, os_pid: port_os_pid(port), line_buffer: []}
-        state = send_rpc(state, "initialize", Protocol.initialize_params(), {:init, nil})
+
+        init_params =
+          Protocol.initialize_params(elicitation?: question_events_supported?(state))
+
+        state = send_rpc(state, "initialize", init_params, {:init, nil})
         {:ok, state}
 
       {:error, reason} ->
