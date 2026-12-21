@@ -58,6 +58,7 @@ defmodule MingaAntigravity.Provider do
            cancelling_rpc_ids: %{Protocol.rpc_id() => true},
            pending_permissions: %{String.t() => {Protocol.rpc_id(), [map()]}},
            denied_tool_calls: %{String.t() => true},
+           tool_outputs: %{String.t() => String.t()},
            models: [map()],
            catalog: [Models.entry()],
            initial_pending: %{String.t() => true},
@@ -189,6 +190,7 @@ defmodule MingaAntigravity.Provider do
       cancelling_rpc_ids: %{},
       pending_permissions: %{},
       denied_tool_calls: %{},
+      tool_outputs: %{},
       models: [],
       catalog: [],
       initial_pending: %{},
@@ -263,7 +265,8 @@ defmodule MingaAntigravity.Provider do
         active_prompt_rpc_id: nil,
         cancelling_rpc_ids: cancelling,
         queued_prompt: nil,
-        pending_permissions: %{}
+        pending_permissions: %{},
+        tool_outputs: %{}
     }
 
     {:reply, :ok, schedule_idle_timer(state)}
@@ -298,7 +301,8 @@ defmodule MingaAntigravity.Provider do
         token_usage: nil,
         queued_prompt: nil,
         pending_permissions: %{},
-        denied_tool_calls: %{}
+        denied_tool_calls: %{},
+        tool_outputs: %{}
     }
 
     if is_port(state.port) do
@@ -743,7 +747,7 @@ defmodule MingaAntigravity.Provider do
 
       {:tool_start, call_id, name, args} when is_binary(req_id) ->
         emit(state, req_id, %Event.ToolStart{tool_call_id: call_id, name: name, args: args})
-        state
+        %{state | tool_outputs: Map.delete(state.tool_outputs, call_id)}
 
       {:tool_update, call_id, name, output} when is_binary(req_id) and output != "" ->
         emit(state, req_id, %Event.ToolUpdate{
@@ -752,7 +756,7 @@ defmodule MingaAntigravity.Provider do
           partial_result: output
         })
 
-        state
+        %{state | tool_outputs: Map.put(state.tool_outputs, call_id, output)}
 
       {:tool_end, call_id, name, status, output, is_error} when is_binary(req_id) ->
         {outcome, denied} =
@@ -762,15 +766,18 @@ defmodule MingaAntigravity.Provider do
             {if(status == :complete, do: :complete, else: :error), state.denied_tool_calls}
           end
 
+        {last_output, tool_outputs} = Map.pop(state.tool_outputs, call_id)
+        final_output = if output == "" and is_binary(last_output), do: last_output, else: output
+
         emit(state, req_id, %Event.ToolEnd{
           tool_call_id: call_id,
           name: name,
           outcome: outcome,
-          result: output,
+          result: final_output,
           is_error: is_error
         })
 
-        %{state | denied_tool_calls: denied}
+        %{state | denied_tool_calls: denied, tool_outputs: tool_outputs}
 
       {:context_usage, used, size} when is_binary(req_id) ->
         emit(state, req_id, %Event.ContextUsage{
@@ -796,7 +803,8 @@ defmodule MingaAntigravity.Provider do
     tool_call = Map.get(params, "toolCall", %{})
     call_id = Map.get(tool_call, "toolCallId", "perm_#{rpc_id}")
     name = Map.get(tool_call, "name") || Map.get(tool_call, "title", "tool")
-    args = Map.get(tool_call, "args") || Map.get(tool_call, "rawInput") || %{}
+    raw_args = Map.get(tool_call, "args") || Map.get(tool_call, "rawInput") || %{}
+    args = Protocol.normalize_tool_args(name, raw_args)
     options = Map.get(params, "options", [])
 
     emit(state, req_id, %Event.ToolApproval{
@@ -826,7 +834,8 @@ defmodule MingaAntigravity.Provider do
       | active_request_id: nil,
         active_prompt_rpc_id: nil,
         token_usage: usage || state.token_usage,
-        pending_permissions: %{}
+        pending_permissions: %{},
+        tool_outputs: %{}
     }
     |> schedule_idle_timer()
   end
@@ -837,7 +846,13 @@ defmodule MingaAntigravity.Provider do
 
     emit(state, req_id, %Event.AgentEnd{usage: nil})
 
-    %{state | active_request_id: nil, active_prompt_rpc_id: nil, pending_permissions: %{}}
+    %{
+      state
+      | active_request_id: nil,
+        active_prompt_rpc_id: nil,
+        pending_permissions: %{},
+        tool_outputs: %{}
+    }
     |> schedule_idle_timer()
   end
 

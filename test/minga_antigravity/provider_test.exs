@@ -141,6 +141,15 @@ defmodule MingaAntigravity.ProviderTest do
               summary = ",".join(b.get("type", "?") for b in blocks)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{sid}:{summary}"}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "EDIT_FILE_EMPTY_OUTPUT":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "edit-1", "name": "edit_file", "rawInput": {"Path": "lib/protocol.ex", "Target": "old_code", "Replacement": "new_code"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "edit-1", "name": "edit_file", "status": "completed", "rawOutput": {}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "EDIT_FILE_STREAMED_DIFF_THEN_STATUS_ONLY_END":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "edit-2", "name": "edit_file", "rawInput": {"Path": "lib/protocol.ex"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "edit-2", "name": "edit_file", "status": "in_progress", "content": [{"type": "diff", "path": "lib/protocol.ex", "oldText": "old_line", "newText": "new_line"}]}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "edit-2", "name": "edit_file", "status": "completed", "rawOutput": {}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
           else:
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "name": "run_command", "args": {"CommandLine": "echo hi"}}}}), flush=True)
@@ -672,6 +681,83 @@ defmodule MingaAntigravity.ProviderTest do
 
     assert_receive {:agent_provider_event, "req-2", %Event.TextDelta{}}, 2_000
     assert_receive {:agent_provider_event, "req-2", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "normalizes edit_file args and emits empty result instead of %{} when rawOutput is empty" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-edit",
+               messages: [%{role: :user, content: "EDIT_FILE_EMPTY_OUTPUT"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-edit", %Event.AgentStart{}}, 2_000
+
+    assert_receive {:agent_provider_event, "req-edit",
+                    %Event.ToolStart{
+                      tool_call_id: "edit-1",
+                      name: "edit_file",
+                      args: %{
+                        "path" => "lib/protocol.ex",
+                        "edits" => [%{"old_text" => "old_code", "new_text" => "new_code"}]
+                      }
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-edit",
+                    %Event.ToolEnd{
+                      tool_call_id: "edit-1",
+                      name: "edit_file",
+                      outcome: :complete,
+                      result: "",
+                      is_error: false
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-edit", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "retains last reported diff output when completion update omits output" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-streamed-diff",
+               messages: [%{role: :user, content: "EDIT_FILE_STREAMED_DIFF_THEN_STATUS_ONLY_END"}]
+             })
+
+    expected_diff = "file: lib/protocol.ex\n-old_line\n+new_line"
+
+    assert_receive {:agent_provider_event, "req-streamed-diff",
+                    %Event.ToolUpdate{
+                      tool_call_id: "edit-2",
+                      name: "edit_file",
+                      partial_result: ^expected_diff
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-streamed-diff",
+                    %Event.ToolEnd{
+                      tool_call_id: "edit-2",
+                      name: "edit_file",
+                      outcome: :complete,
+                      result: ^expected_diff,
+                      is_error: false
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-streamed-diff", %Event.AgentEnd{}}, 2_000
 
     GenServer.stop(pid)
   end
