@@ -260,40 +260,63 @@ defmodule MingaAntigravity.Protocol do
   @doc "Extracts text content from ACP tool output (`rawOutput` or `content` blocks)."
   @spec extract_tool_output(map()) :: String.t()
   def extract_tool_output(update) when is_map(update) do
-    content_text =
-      update
-      |> Map.get("content", [])
-      |> extract_content_blocks()
+    blocks = Map.get(update, "content", [])
+    text_content = extract_text_blocks(blocks)
+    diff_content = extract_diff_blocks(blocks)
+    raw_text = format_raw_output(Map.get(update, "rawOutput"))
 
-    if content_text != "" do
-      content_text
-    else
-      format_raw_output(Map.get(update, "rawOutput"))
-    end
+    primary_text = if text_content != "", do: text_content, else: raw_text
+    combine_tool_output(primary_text, diff_content)
   end
 
+  @spec combine_tool_output(String.t(), String.t()) :: String.t()
+  defp combine_tool_output("", diff_content), do: diff_content
+  defp combine_tool_output(primary_text, ""), do: primary_text
+  defp combine_tool_output(same, same), do: same
+  defp combine_tool_output(primary_text, diff_content), do: primary_text <> "\n\n" <> diff_content
+
   @spec maybe_put_canonical_path(map()) :: map()
-  defp maybe_put_canonical_path(%{"path" => path} = args) when is_binary(path), do: args
+  defp maybe_put_canonical_path(%{"path" => path} = args) when is_binary(path) and path != "",
+    do: args
 
   defp maybe_put_canonical_path(args) do
     case Map.get(args, "Path") || Map.get(args, "TargetFile") do
-      path when is_binary(path) -> Map.put(args, "path", path)
+      path when is_binary(path) and path != "" -> Map.put(args, "path", path)
       _other -> args
     end
   end
 
   @spec maybe_put_canonical_edits(map()) :: map()
-  defp maybe_put_canonical_edits(args) do
-    case Map.get(args, "edits") || Map.get(args, "Edits") do
-      edits when is_list(edits) ->
-        Map.put(args, "edits", normalize_edit_entries(edits))
+  defp maybe_put_canonical_edits(%{"edits" => edits} = args) when is_list(edits) do
+    Map.put(args, "edits", normalize_existing_edits(edits))
+  end
 
-      _other ->
-        case normalize_edit_entry(args) do
-          {:ok, entry} -> Map.put(args, "edits", [entry])
-          :error -> args
-        end
+  defp maybe_put_canonical_edits(%{"Edits" => edits} = args) when is_list(edits) do
+    case normalize_edit_entries(edits) do
+      [] -> args
+      normalized -> Map.put(args, "edits", normalized)
     end
+  end
+
+  defp maybe_put_canonical_edits(args) do
+    case normalize_single_edit(args) do
+      {:ok, entry} -> Map.put(args, "edits", [entry])
+      :error -> args
+    end
+  end
+
+  @spec normalize_existing_edits([term()]) :: [term()]
+  defp normalize_existing_edits(edits) do
+    Enum.map(edits, fn
+      entry when is_map(entry) ->
+        case normalize_edit_entry(entry) do
+          {:ok, normalized} -> normalized
+          :error -> entry
+        end
+
+      other ->
+        other
+    end)
   end
 
   @spec normalize_edit_entries([term()]) :: [map()]
@@ -311,140 +334,222 @@ defmodule MingaAntigravity.Protocol do
   end
 
   @spec normalize_edit_entry(map()) :: {:ok, map()} | :error
-  defp normalize_edit_entry(map) do
-    cond do
-      Map.has_key?(map, "old_text") or Map.has_key?(map, "new_text") ->
-        {:ok,
-         %{
-           "old_text" => text_or_empty(map, "old_text"),
-           "new_text" => text_or_empty(map, "new_text")
-         }}
-
-      Map.has_key?(map, "Target") or Map.has_key?(map, "Replacement") ->
-        {:ok,
-         %{
-           "old_text" => text_or_empty(map, "Target"),
-           "new_text" => text_or_empty(map, "Replacement")
-         }}
-
-      Map.has_key?(map, "old_string") or Map.has_key?(map, "new_string") ->
-        {:ok,
-         %{
-           "old_text" => text_or_empty(map, "old_string"),
-           "new_text" => text_or_empty(map, "new_string")
-         }}
-
-      true ->
-        :error
-    end
+  defp normalize_edit_entry(%{"old_text" => old_text, "new_text" => new_text} = entry)
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, entry}
   end
 
-  @spec text_or_empty(map(), String.t()) :: String.t()
-  defp text_or_empty(map, key) do
-    case Map.get(map, key) do
-      text when is_binary(text) -> text
-      nil -> ""
-      other -> inspect(other)
-    end
+  defp normalize_edit_entry(%{"Target" => old_text, "Replacement" => new_text} = entry)
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, entry |> Map.put("old_text", old_text) |> Map.put("new_text", new_text)}
   end
 
-  @spec extract_content_blocks(term()) :: String.t()
-  defp extract_content_blocks(blocks) when is_list(blocks) do
+  defp normalize_edit_entry(%{"old_string" => old_text, "new_string" => new_text} = entry)
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, entry |> Map.put("old_text", old_text) |> Map.put("new_text", new_text)}
+  end
+
+  defp normalize_edit_entry(_entry), do: :error
+
+  @spec normalize_single_edit(map()) :: {:ok, map()} | :error
+  defp normalize_single_edit(%{"old_text" => old_text, "new_text" => new_text})
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, %{"old_text" => old_text, "new_text" => new_text}}
+  end
+
+  defp normalize_single_edit(%{"Target" => old_text, "Replacement" => new_text})
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, %{"old_text" => old_text, "new_text" => new_text}}
+  end
+
+  defp normalize_single_edit(%{"old_string" => old_text, "new_string" => new_text})
+       when is_binary(old_text) and is_binary(new_text) do
+    {:ok, %{"old_text" => old_text, "new_text" => new_text}}
+  end
+
+  defp normalize_single_edit(_args), do: :error
+
+  @spec extract_text_blocks(term()) :: String.t()
+  defp extract_text_blocks(blocks) when is_list(blocks) do
     blocks
-    |> Enum.map(&extract_content_block/1)
+    |> Enum.map(&extract_text_block/1)
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n")
     |> String.trim()
   end
 
-  defp extract_content_blocks(_other), do: ""
+  defp extract_text_blocks(_other), do: ""
 
-  @spec extract_content_block(term()) :: String.t()
-  defp extract_content_block(%{
+  @spec extract_text_block(term()) :: String.t()
+  defp extract_text_block(%{
          "type" => "content",
          "content" => %{"type" => "text", "text" => text}
        })
        when is_binary(text),
        do: text
 
-  defp extract_content_block(%{"type" => "text", "text" => text}) when is_binary(text), do: text
-  defp extract_content_block(%{"type" => "diff"} = block), do: format_diff_block(block)
-  defp extract_content_block(_other), do: ""
+  defp extract_text_block(%{"type" => "text", "text" => text}) when is_binary(text), do: text
+  defp extract_text_block(_other), do: ""
 
-  @spec format_diff_block(map()) :: String.t()
-  defp format_diff_block(block) do
-    old_text =
-      case Map.get(block, "oldText") do
-        text when is_binary(text) -> text
-        _other -> ""
-      end
+  @typep diff_budget :: %{
+           remaining_bytes: non_neg_integer(),
+           remaining_myers_lines: non_neg_integer(),
+           remaining_output_lines: non_neg_integer()
+         }
 
-    new_text =
-      case Map.get(block, "newText") do
-        text when is_binary(text) -> text
-        _other -> ""
-      end
+  @spec extract_diff_blocks(term()) :: String.t()
+  defp extract_diff_blocks(blocks) when is_list(blocks) do
+    initial_budget = %{
+      remaining_bytes: @max_diff_bytes,
+      remaining_myers_lines: @max_myers_lines,
+      remaining_output_lines: @max_diff_lines
+    }
 
-    path =
-      case Map.get(block, "path") do
-        p when is_binary(p) and p != "" -> p
-        _other -> nil
-      end
+    blocks
+    |> Enum.filter(&match?(%{"type" => "diff"}, &1))
+    |> Enum.reduce_while({initial_budget, []}, fn block, {budget, acc} ->
+      reduce_diff_block(block, budget, acc)
+    end)
+    |> elem(1)
+    |> Enum.reverse()
+    |> Enum.join("\n")
+    |> String.trim()
+  end
 
-    case bounded_diff_lines(old_text, new_text) do
-      [] -> ""
-      lines -> format_diff_with_header(path, lines)
+  defp extract_diff_blocks(_other), do: ""
+
+  @spec reduce_diff_block(map(), diff_budget(), [String.t()]) ::
+          {:cont, {diff_budget(), [String.t()]}} | {:halt, {diff_budget(), [String.t()]}}
+  defp reduce_diff_block(block, budget, acc) do
+    case parse_diff_block(block) do
+      :ignore ->
+        {:cont, {budget, acc}}
+
+      {:ok, path, old_text, new_text} ->
+        format_diff_within_budget(path, old_text, new_text, budget, acc)
     end
   end
+
+  @spec parse_diff_block(map()) :: {:ok, String.t() | nil, String.t(), String.t()} | :ignore
+  defp parse_diff_block(%{"newText" => new_text} = block) when is_binary(new_text) do
+    old_text =
+      case Map.get(block, "oldText") do
+        nil -> {:ok, ""}
+        text when is_binary(text) -> {:ok, text}
+        _invalid -> :ignore
+      end
+
+    with {:ok, old} <- old_text,
+         true <- old != new_text do
+      path =
+        case Map.get(block, "path") do
+          p when is_binary(p) and p != "" -> p
+          _other -> nil
+        end
+
+      {:ok, path, old, new_text}
+    else
+      _other -> :ignore
+    end
+  end
+
+  defp parse_diff_block(_block), do: :ignore
+
+  @spec format_diff_within_budget(
+          String.t() | nil,
+          String.t(),
+          String.t(),
+          diff_budget(),
+          [String.t()]
+        ) :: {:cont, {diff_budget(), [String.t()]}} | {:halt, {diff_budget(), [String.t()]}}
+  defp format_diff_within_budget(path, old_text, new_text, budget, acc) do
+    block_bytes = byte_size(old_text) + byte_size(new_text)
+
+    cond do
+      budget.remaining_output_lines == 0 ->
+        {:halt, {budget, ["… remaining diff blocks are not shown" | acc]}}
+
+      block_bytes > budget.remaining_bytes ->
+        {:halt, {budget, [over_budget_note(path, acc) | acc]}}
+
+      true ->
+        case compute_diff_lines(old_text, new_text, budget.remaining_myers_lines) do
+          :over_budget ->
+            {:halt, {budget, [over_budget_note(path, acc) | acc]}}
+
+          {:ok, [], myers_used} ->
+            next_budget = %{
+              budget
+              | remaining_bytes: budget.remaining_bytes - block_bytes,
+                remaining_myers_lines: budget.remaining_myers_lines - myers_used
+            }
+
+            {:cont, {next_budget, acc}}
+
+          {:ok, changed_lines, myers_used} ->
+            {shown, rest} = Enum.split(changed_lines, budget.remaining_output_lines)
+
+            lines =
+              case rest do
+                [] -> shown
+                _more -> shown ++ ["… #{length(rest)} more changed lines are not shown"]
+              end
+
+            formatted = format_diff_with_header(path, lines)
+
+            next_budget = %{
+              remaining_bytes: budget.remaining_bytes - block_bytes,
+              remaining_myers_lines: budget.remaining_myers_lines - myers_used,
+              remaining_output_lines: budget.remaining_output_lines - length(shown)
+            }
+
+            if rest == [] do
+              {:cont, {next_budget, [formatted | acc]}}
+            else
+              {:halt, {next_budget, [formatted | acc]}}
+            end
+        end
+    end
+  end
+
+  @spec over_budget_note(String.t() | nil, [String.t()]) :: String.t()
+  defp over_budget_note(path, []),
+    do: format_diff_with_header(path, ["Diff is too large to preview."])
+
+  defp over_budget_note(_path, _acc),
+    do: "… remaining diff blocks are too large to preview."
 
   @spec format_diff_with_header(String.t() | nil, [String.t()]) :: String.t()
   defp format_diff_with_header(nil, lines), do: Enum.join(lines, "\n")
   defp format_diff_with_header(path, lines), do: Enum.join(["file: #{path}" | lines], "\n")
 
-  @spec bounded_diff_lines(String.t(), String.t()) :: [String.t()]
-  defp bounded_diff_lines(same, same), do: []
-
-  defp bounded_diff_lines(old_text, new_text)
-       when byte_size(old_text) + byte_size(new_text) > @max_diff_bytes do
-    ["Diff is too large to preview."]
+  @spec compute_diff_lines(String.t(), String.t(), non_neg_integer()) ::
+          {:ok, [String.t()], non_neg_integer()} | :over_budget
+  defp compute_diff_lines("", new_text, _remaining_myers) do
+    {:ok, new_text |> split_diff_lines() |> Enum.map(&("+" <> &1)), 0}
   end
 
-  defp bounded_diff_lines("", new_text) do
-    new_text
-    |> split_diff_lines()
-    |> Enum.map(&("+" <> &1))
-    |> cap_diff_lines()
+  defp compute_diff_lines(old_text, "", _remaining_myers) do
+    {:ok, old_text |> split_diff_lines() |> Enum.map(&("-" <> &1)), 0}
   end
 
-  defp bounded_diff_lines(old_text, "") do
-    old_text
-    |> split_diff_lines()
-    |> Enum.map(&("-" <> &1))
-    |> cap_diff_lines()
-  end
-
-  defp bounded_diff_lines(old_text, new_text) do
+  defp compute_diff_lines(old_text, new_text, remaining_myers) do
     old_lines = split_diff_lines(old_text)
     new_lines = split_diff_lines(new_text)
+    myers_cost = length(old_lines) + length(new_lines)
 
-    if length(old_lines) + length(new_lines) > @max_myers_lines do
-      ["Diff is too large to preview."]
+    if myers_cost > remaining_myers do
+      :over_budget
     else
-      List.myers_difference(old_lines, new_lines)
-      |> Enum.flat_map(fn
-        {:eq, _lines} -> []
-        {:del, lines} -> Enum.map(lines, &("-" <> &1))
-        {:ins, lines} -> Enum.map(lines, &("+" <> &1))
-      end)
-      |> cap_diff_lines()
-    end
-  end
+      lines =
+        List.myers_difference(old_lines, new_lines)
+        |> Enum.flat_map(fn
+          {:eq, _lines} -> []
+          {:del, del_lines} -> Enum.map(del_lines, &("-" <> &1))
+          {:ins, ins_lines} -> Enum.map(ins_lines, &("+" <> &1))
+        end)
 
-  @spec cap_diff_lines([String.t()]) :: [String.t()]
-  defp cap_diff_lines(lines) do
-    case Enum.split(lines, @max_diff_lines) do
-      {shown, []} -> shown
-      {shown, rest} -> shown ++ ["… #{length(rest)} more changed lines are not shown"]
+      {:ok, lines, myers_cost}
     end
   end
 
@@ -460,6 +565,7 @@ defmodule MingaAntigravity.Protocol do
 
   @spec format_raw_output(term()) :: String.t()
   defp format_raw_output(%{"output" => output}) when is_binary(output), do: output
+  defp format_raw_output(%{"error" => error}) when is_binary(error), do: error
   defp format_raw_output(output) when is_binary(output), do: output
   defp format_raw_output(nil), do: ""
   defp format_raw_output(map) when is_map(map) and map_size(map) == 0, do: ""

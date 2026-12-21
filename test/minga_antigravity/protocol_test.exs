@@ -161,9 +161,78 @@ defmodule MingaAntigravity.ProtocolTest do
       }
 
       assert Protocol.extract_tool_output(unchanged) == ""
+
+      missing_new_text = %{
+        "content" => [
+          %{"type" => "diff", "path" => "lib/partial.ex", "oldText" => "keep me"}
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(missing_new_text) == ""
+
+      invalid_new_text = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/partial.ex",
+            "oldText" => "keep me",
+            "newText" => nil
+          }
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(invalid_new_text) == ""
+
+      explicit_deletion = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/deleted.ex",
+            "oldText" => "gone",
+            "newText" => ""
+          }
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(explicit_deletion) == "file: lib/deleted.ex\n-gone"
     end
 
-    test "bounds large ACP diff blocks by byte budget and output line count" do
+    test "preserves meaningful rawOutput diagnostics alongside rendered diff blocks" do
+      failed_with_diff = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/protocol.ex",
+            "oldText" => "a",
+            "newText" => "b"
+          }
+        ],
+        "rawOutput" => %{"error" => "edit 2 failed: target not found"}
+      }
+
+      assert Protocol.extract_tool_output(failed_with_diff) ==
+               "edit 2 failed: target not found\n\nfile: lib/protocol.ex\n-a\n+b"
+
+      failed_with_oversized_diff = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/huge.ex",
+            "oldText" => String.duplicate("a", 40_000),
+            "newText" => String.duplicate("b", 40_000)
+          }
+        ],
+        "rawOutput" => "patch rejected"
+      }
+
+      assert Protocol.extract_tool_output(failed_with_oversized_diff) ==
+               "patch rejected\n\nfile: lib/huge.ex\nDiff is too large to preview."
+    end
+
+    test "bounds large ACP diff blocks across the whole update by bytes, lines, and output count" do
       oversized = %{
         "content" => [
           %{
@@ -198,6 +267,42 @@ defmodule MingaAntigravity.ProtocolTest do
       assert List.last(output_lines) == "… 20 more changed lines are not shown"
       # header + 40 shown lines + 1 truncation note
       assert length(output_lines) == 42
+
+      # Many medium blocks together exceed the shared 65_536-byte update budget.
+      medium_blocks =
+        for i <- 1..10 do
+          %{
+            "type" => "diff",
+            "path" => "lib/file_#{i}.ex",
+            "oldText" => String.duplicate("a", 5_000),
+            "newText" => String.duplicate("b", 5_000)
+          }
+        end
+
+      multi_output =
+        Protocol.extract_tool_output(%{"content" => medium_blocks, "rawOutput" => %{}})
+
+      assert multi_output =~ "file: lib/file_1.ex"
+      assert multi_output =~ "remaining diff blocks are too large to preview"
+      refute multi_output =~ "file: lib/file_10.ex"
+
+      # Many small blocks together hit the shared 40-line output cap.
+      small_blocks =
+        for i <- 1..50 do
+          %{
+            "type" => "diff",
+            "path" => "lib/small_#{i}.ex",
+            "oldText" => "old_#{i}",
+            "newText" => "new_#{i}"
+          }
+        end
+
+      capped_output =
+        Protocol.extract_tool_output(%{"content" => small_blocks, "rawOutput" => %{}})
+
+      assert capped_output =~ "file: lib/small_1.ex"
+      assert capped_output =~ "remaining diff blocks are not shown"
+      refute capped_output =~ "file: lib/small_50.ex"
     end
   end
 
@@ -221,7 +326,7 @@ defmodule MingaAntigravity.ProtocolTest do
       assert args["edits"] == [%{"old_text" => "old", "new_text" => "new"}]
     end
 
-    test "normalizes multi-edit edit_file arguments from Edits list" do
+    test "normalizes multi-edit edit_file arguments and rejects incomplete entries without inventing deletions" do
       assert {:tool_start, "c-edit-2", "edit_file", args} =
                Protocol.decode_session_update(%{
                  "update" => %{
@@ -232,7 +337,9 @@ defmodule MingaAntigravity.ProtocolTest do
                      "Path" => "lib/provider.ex",
                      "Edits" => [
                        %{"Target" => "a", "Replacement" => "b"},
-                       %{"Target" => "c", "Replacement" => nil}
+                       %{"Target" => "deleted", "Replacement" => ""},
+                       %{"Target" => "incomplete_nil", "Replacement" => nil},
+                       %{"Target" => "incomplete_missing"}
                      ]
                    }
                  }
@@ -240,16 +347,25 @@ defmodule MingaAntigravity.ProtocolTest do
 
       assert args["path"] == "lib/provider.ex"
 
-      assert args["edits"] == [
+      assert Enum.map(args["edits"], &Map.take(&1, ["old_text", "new_text"])) == [
                %{"old_text" => "a", "new_text" => "b"},
-               %{"old_text" => "c", "new_text" => ""}
+               %{"old_text" => "deleted", "new_text" => ""}
              ]
+
+      incomplete_single =
+        Protocol.normalize_tool_args("edit_file", %{
+          "Path" => "lib/provider.ex",
+          "Target" => "do_not_delete"
+        })
+
+      assert incomplete_single["path"] == "lib/provider.ex"
+      refute Map.has_key?(incomplete_single, "edits")
     end
 
-    test "leaves canonical edit_file and non-edit tool args unchanged" do
+    test "leaves canonical edit_file entries (including extra fields) and non-edit tool args intact" do
       canonical = %{
         "path" => "lib/app.ex",
-        "edits" => [%{"old_text" => "x", "new_text" => "y"}]
+        "edits" => [%{"old_text" => "x", "new_text" => "y", "occurrence" => 2}]
       }
 
       assert Protocol.normalize_tool_args("edit_file", canonical) == canonical
