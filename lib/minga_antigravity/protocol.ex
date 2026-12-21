@@ -23,7 +23,8 @@ defmodule MingaAntigravity.Protocol do
           | {:thinking_delta, String.t()}
           | {:tool_start, String.t(), String.t(), map()}
           | {:tool_update, String.t(), String.t(), String.t()}
-          | {:tool_end, String.t(), String.t(), :complete | :failed, String.t(), boolean()}
+          | {:tool_end, String.t(), String.t(), :complete | :failed | :cancelled, String.t(),
+             boolean()}
           | {:context_usage, non_neg_integer(), pos_integer() | nil}
           | {:available_commands, [map()]}
           | {:session_info, map()}
@@ -718,9 +719,17 @@ defmodule MingaAntigravity.Protocol do
     output = extract_tool_output(update)
 
     case status do
-      "completed" -> {:tool_end, id, name, :complete, output, false}
-      "failed" -> {:tool_end, id, name, :failed, output, true}
-      _other -> {:tool_update, id, name, output}
+      "completed" ->
+        {:tool_end, id, name, :complete, output, false}
+
+      "failed" ->
+        {:tool_end, id, name, :failed, output, true}
+
+      cancelled when cancelled in ["cancelled", "canceled"] ->
+        {:tool_end, id, name, :cancelled, output, true}
+
+      _other ->
+        {:tool_update, id, name, output}
     end
   end
 
