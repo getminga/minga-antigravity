@@ -23,6 +23,7 @@ defmodule MingaAntigravity.Provider do
 
   @default_thinking_options ["low", "medium", "high", "xhigh"]
   @default_idle_timeout_ms 600_000
+  @question_request_module Module.concat(Event, QuestionRequest)
 
   @typep pending_rpc ::
            {:init, GenServer.from() | nil}
@@ -194,7 +195,7 @@ defmodule MingaAntigravity.Provider do
       pending_permissions: %{},
       pending_questions: %{},
       question_request_module:
-        Keyword.get(opts, :question_request_module, default_question_request_module()),
+        Keyword.get(opts, :question_request_module, @question_request_module),
       denied_tool_calls: %{},
       models: [],
       catalog: [],
@@ -1171,11 +1172,6 @@ defmodule MingaAntigravity.Provider do
     :ok
   rescue
     ArgumentError -> {:error, :port_closed}
-  end
-
-  @spec default_question_request_module() :: module()
-  defp default_question_request_module do
-    Module.concat([MingaAgent, Event, QuestionRequest])
   end
 
   @spec question_events_supported?(state()) :: boolean()
