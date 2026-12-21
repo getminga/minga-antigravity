@@ -6,6 +6,8 @@ defmodule MingaAntigravity.Protocol do
   @max_diff_bytes 65_536
   @max_diff_lines 40
   @max_myers_lines 2_000
+  @max_diff_blocks 64
+  @max_diff_path_bytes 256
 
   @type rpc_id :: pos_integer() | String.t()
 
@@ -392,6 +394,7 @@ defmodule MingaAntigravity.Protocol do
   defp extract_text_block(_other), do: ""
 
   @typep diff_budget :: %{
+           remaining_blocks: non_neg_integer(),
            remaining_bytes: non_neg_integer(),
            remaining_myers_lines: non_neg_integer(),
            remaining_output_lines: non_neg_integer()
@@ -400,33 +403,42 @@ defmodule MingaAntigravity.Protocol do
   @spec extract_diff_blocks(term()) :: String.t()
   defp extract_diff_blocks(blocks) when is_list(blocks) do
     initial_budget = %{
+      remaining_blocks: @max_diff_blocks,
       remaining_bytes: @max_diff_bytes,
       remaining_myers_lines: @max_myers_lines,
       remaining_output_lines: @max_diff_lines
     }
 
     blocks
-    |> Enum.filter(&match?(%{"type" => "diff"}, &1))
-    |> Enum.reduce_while({initial_budget, []}, fn block, {budget, acc} ->
-      reduce_diff_block(block, budget, acc)
+    |> Enum.reduce_while({initial_budget, []}, fn
+      %{"type" => "diff"} = block, {budget, acc} ->
+        reduce_diff_block(block, budget, acc)
+
+      _other, state ->
+        {:cont, state}
     end)
     |> elem(1)
     |> Enum.reverse()
     |> Enum.join("\n")
-    |> String.trim()
   end
 
   defp extract_diff_blocks(_other), do: ""
 
   @spec reduce_diff_block(map(), diff_budget(), [String.t()]) ::
           {:cont, {diff_budget(), [String.t()]}} | {:halt, {diff_budget(), [String.t()]}}
+  defp reduce_diff_block(_block, %{remaining_blocks: 0} = budget, acc) do
+    {:halt, {budget, [over_budget_note(nil, acc) | acc]}}
+  end
+
   defp reduce_diff_block(block, budget, acc) do
+    next_budget = %{budget | remaining_blocks: budget.remaining_blocks - 1}
+
     case parse_diff_block(block) do
       :ignore ->
-        {:cont, {budget, acc}}
+        {:cont, {next_budget, acc}}
 
       {:ok, path, old_text, new_text} ->
-        format_diff_within_budget(path, old_text, new_text, budget, acc)
+        format_diff_within_budget(path, old_text, new_text, next_budget, acc)
     end
   end
 
@@ -443,7 +455,7 @@ defmodule MingaAntigravity.Protocol do
          true <- old != new_text do
       path =
         case Map.get(block, "path") do
-          p when is_binary(p) and p != "" -> p
+          p when is_binary(p) and p != "" -> bound_diff_path(p)
           _other -> nil
         end
 
@@ -463,7 +475,8 @@ defmodule MingaAntigravity.Protocol do
           [String.t()]
         ) :: {:cont, {diff_budget(), [String.t()]}} | {:halt, {diff_budget(), [String.t()]}}
   defp format_diff_within_budget(path, old_text, new_text, budget, acc) do
-    block_bytes = byte_size(old_text) + byte_size(new_text)
+    header_bytes = if is_binary(path), do: byte_size(path) + 6, else: 0
+    block_bytes = byte_size(old_text) + byte_size(new_text) + header_bytes
 
     cond do
       budget.remaining_output_lines == 0 ->
@@ -477,15 +490,6 @@ defmodule MingaAntigravity.Protocol do
           :over_budget ->
             {:halt, {budget, [over_budget_note(path, acc) | acc]}}
 
-          {:ok, [], myers_used} ->
-            next_budget = %{
-              budget
-              | remaining_bytes: budget.remaining_bytes - block_bytes,
-                remaining_myers_lines: budget.remaining_myers_lines - myers_used
-            }
-
-            {:cont, {next_budget, acc}}
-
           {:ok, changed_lines, myers_used} ->
             {shown, rest} = Enum.split(changed_lines, budget.remaining_output_lines)
 
@@ -498,9 +502,10 @@ defmodule MingaAntigravity.Protocol do
             formatted = format_diff_with_header(path, lines)
 
             next_budget = %{
-              remaining_bytes: budget.remaining_bytes - block_bytes,
-              remaining_myers_lines: budget.remaining_myers_lines - myers_used,
-              remaining_output_lines: budget.remaining_output_lines - length(shown)
+              budget
+              | remaining_bytes: budget.remaining_bytes - block_bytes,
+                remaining_myers_lines: budget.remaining_myers_lines - myers_used,
+                remaining_output_lines: budget.remaining_output_lines - length(shown)
             }
 
             if rest == [] do
@@ -522,6 +527,22 @@ defmodule MingaAntigravity.Protocol do
   @spec format_diff_with_header(String.t() | nil, [String.t()]) :: String.t()
   defp format_diff_with_header(nil, lines), do: Enum.join(lines, "\n")
   defp format_diff_with_header(path, lines), do: Enum.join(["file: #{path}" | lines], "\n")
+
+  @spec bound_diff_path(String.t()) :: String.t()
+  defp bound_diff_path(path) when byte_size(path) <= @max_diff_path_bytes, do: path
+
+  defp bound_diff_path(path) do
+    limit = @max_diff_path_bytes - 3
+    valid_utf8_prefix(binary_part(path, 0, limit)) <> "..."
+  end
+
+  @spec valid_utf8_prefix(binary()) :: String.t()
+  defp valid_utf8_prefix(bytes) do
+    case :unicode.characters_to_binary(bytes) do
+      valid when is_binary(valid) -> valid
+      {_status, valid, _rest} -> valid
+    end
+  end
 
   @spec compute_diff_lines(String.t(), String.t(), non_neg_integer()) ::
           {:ok, [String.t()], non_neg_integer()} | :over_budget
@@ -549,7 +570,22 @@ defmodule MingaAntigravity.Protocol do
           {:ins, ins_lines} -> Enum.map(ins_lines, &("+" <> &1))
         end)
 
-      {:ok, lines, myers_cost}
+      case lines do
+        [] -> {:ok, [terminator_change_note(old_text, new_text)], myers_cost}
+        changed -> {:ok, changed, myers_cost}
+      end
+    end
+  end
+
+  @spec terminator_change_note(String.t(), String.t()) :: String.t()
+  defp terminator_change_note(old_text, new_text) do
+    old_nl? = String.ends_with?(old_text, "\n")
+    new_nl? = String.ends_with?(new_text, "\n")
+
+    cond do
+      new_nl? and not old_nl? -> "Final newline added"
+      old_nl? and not new_nl? -> "Final newline removed"
+      true -> "Line endings changed"
     end
   end
 

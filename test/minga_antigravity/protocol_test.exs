@@ -200,6 +200,87 @@ defmodule MingaAntigravity.ProtocolTest do
       assert Protocol.extract_tool_output(explicit_deletion) == "file: lib/deleted.ex\n-gone"
     end
 
+    test "preserves trailing whitespace on changed lines and notes terminator-only edits" do
+      added_newline = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/a.ex",
+            "oldText" => "line_1",
+            "newText" => "line_1\n"
+          }
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(added_newline) == "file: lib/a.ex\nFinal newline added"
+
+      removed_newline = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/a.ex",
+            "oldText" => "line_1\n",
+            "newText" => "line_1"
+          }
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(removed_newline) ==
+               "file: lib/a.ex\nFinal newline removed"
+
+      trailing_spaces = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => "lib/ws.ex",
+            "oldText" => "hello",
+            "newText" => "hello   "
+          }
+        ],
+        "rawOutput" => %{}
+      }
+
+      assert Protocol.extract_tool_output(trailing_spaces) == "file: lib/ws.ex\n-hello\n+hello   "
+    end
+
+    test "bounds long diff paths on both normal previews and over-budget notices without trimming diagnostics" do
+      huge_path = "lib/" <> String.duplicate("segment/", 100) <> "file.ex"
+
+      oversized = %{
+        "content" => [
+          %{
+            "type" => "diff",
+            "path" => huge_path,
+            "oldText" => String.duplicate("a", 40_000),
+            "newText" => String.duplicate("b", 40_000)
+          }
+        ],
+        "rawOutput" => %{"error" => "edit rejected: full diagnostic preserved"}
+      }
+
+      output = Protocol.extract_tool_output(oversized)
+      assert String.starts_with?(output, "edit rejected: full diagnostic preserved\n\nfile: lib/")
+      [_, "", header_line, notice_line] = String.split(output, "\n")
+      assert byte_size(header_line) <= 262
+      assert String.ends_with?(header_line, "...")
+      assert notice_line == "Diff is too large to preview."
+
+      many_unchanged =
+        for i <- 1..80 do
+          %{
+            "type" => "diff",
+            "path" => "lib/same_#{i}.ex",
+            "oldText" => "same",
+            "newText" => "same"
+          }
+        end
+
+      assert Protocol.extract_tool_output(%{"content" => many_unchanged, "rawOutput" => %{}}) ==
+               "Diff is too large to preview."
+    end
+
     test "preserves meaningful rawOutput diagnostics alongside rendered diff blocks" do
       failed_with_diff = %{
         "content" => [
