@@ -796,7 +796,8 @@ defmodule MingaAntigravity.Provider do
     tool_call = Map.get(params, "toolCall", %{})
     call_id = Map.get(tool_call, "toolCallId", "perm_#{rpc_id}")
     name = Map.get(tool_call, "name") || Map.get(tool_call, "title", "tool")
-    args = Map.get(tool_call, "args") || Map.get(tool_call, "rawInput") || %{}
+    raw_args = Map.get(tool_call, "args") || Map.get(tool_call, "rawInput") || %{}
+    args = Protocol.normalize_tool_args(name, raw_args)
     options = Map.get(params, "options", [])
 
     emit(state, req_id, %Event.ToolApproval{
