@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+Requires `minga_sdk` 0.2.1. Native question cards need a Minga build that includes getminga/minga#5998; on older builds the extension behaves as before.
+
+- When `agy` asks a clarifying question (`ask_question`, sent over ACP as an `elicitation/create` form request), Minga shows it in its native question card and sends your answer back, instead of the tool call hanging until you interrupt it. The extension only tells `agy` it can answer questions when the Minga host supports question cards.
+- Answers are checked against the question's form before they are sent, and questions are tied to the current session, so an answer to an old or cancelled question can't reach a new one. Aborting a turn, starting a new session, or `agy` exiting cancels any open question.
+- A request from `agy` that the extension doesn't understand is logged as a warning and answered with a JSON-RPC "method not found" error, instead of being dropped silently.
+- Finished `edit_file` calls show a readable diff instead of `%{}`. Diffs are size-limited so a large full-file edit can't stall the session, and Antigravity's edit arguments are normalized so Minga's diff preview matches them.
+
 ## 0.3.0
 
 Requires `minga_sdk` 0.2.1. The thinking-level display needs a Minga build that includes getminga/minga#5453.
