@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+Requires `minga_sdk` 0.2.1.
+
+- When an Antigravity turn finishes or fails while a tool call never reported a terminal update, the provider now settles those active tools before ending the turn, preserving any partial output so Minga does not stay stuck on working.
+- Tool updates reported by `agy` as `cancelled` or `canceled` are now decoded as cancelled tool ends instead of leaving the tool in flight.
+- Denied tool calls now report the expected rejection message to Minga whether or not `agy` sends a follow-up update, and denied tool call ids are cleared between turns so a reused id on a later turn is not misclassified as denied.
+
 ## 0.4.0
 
 Requires `minga_sdk` 0.2.1. Native question cards need a Minga build that includes getminga/minga#5998; on older builds the extension behaves as before.
