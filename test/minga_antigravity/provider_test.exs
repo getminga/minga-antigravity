@@ -211,6 +211,30 @@ defmodule MingaAntigravity.ProviderTest do
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "edit-2", "name": "edit_file", "status": "in_progress", "content": [{"type": "diff", "path": "lib/protocol.ex", "oldText": "old_line", "newText": "new_line"}]}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "edit-2", "name": "edit_file", "status": "completed", "rawOutput": {}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "UNSETTLED_TOOLS_FINISH":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "read-ok", "name": "read_file", "rawInput": {"Path": "a.ex"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "read-dropped", "name": "read_file", "rawInput": {"Path": "b.ex"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "read-ok", "name": "read_file", "status": "completed", "rawOutput": {"output": "contents"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "read-dropped", "name": "read_file", "status": "in_progress", "rawOutput": {"output": "partial output"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "UNSETTLED_TOOL_FAIL":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "cmd-dropped", "name": "run_command", "rawInput": {"CommandLine": "mix test"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "upstream reset"}}), flush=True)
+          elif text == "DENIED_TOOL_NO_END":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-deny", "name": "run_command", "args": {"CommandLine": "rm -rf /tmp/x"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": "perm-deny", "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "tc-deny", "name": "run_command", "args": {"CommandLine": "rm -rf /tmp/x"}}, "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]}}), flush=True)
+              resp_line = sys.stdin.readline().strip()
+              if not resp_line:
+                  break
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "REUSE_DENIED_ID_COMPLETE":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-deny", "name": "run_command", "args": {"CommandLine": "echo ok"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-deny", "name": "run_command", "status": "completed", "rawOutput": {"output": "ok"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "CANCELLED_TOOL":
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "cmd-cancel", "name": "run_command", "rawInput": {"CommandLine": "sleep 10"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "cmd-cancel", "name": "run_command", "status": "cancelled", "rawOutput": {"output": "cancelled by server"}}}}), flush=True)
+              print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
           else:
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "name": "run_command", "args": {"CommandLine": "echo hi"}}}}), flush=True)
@@ -311,7 +335,11 @@ defmodule MingaAntigravity.ProviderTest do
     send(reply_to, {:tool_approval_response, "tc1", :reject})
 
     assert_receive {:agent_provider_event, "req-reject",
-                    %Event.ToolEnd{tool_call_id: "tc1", outcome: :denied, result: "deny"}},
+                    %Event.ToolEnd{
+                      tool_call_id: "tc1",
+                      outcome: :denied,
+                      result: "Tool rejected by user"
+                    }},
                    2_000
 
     assert_receive {:agent_provider_event, "req-reject", %Event.AgentEnd{}}, 2_000
@@ -1012,7 +1040,8 @@ defmodule MingaAntigravity.ProviderTest do
       replaying?: false,
       token_usage: nil,
       denied_tool_calls: %{},
-      tool_outputs: %{}
+      tool_outputs: %{},
+      active_tools: []
     }
 
     from = {self(), make_ref()}
@@ -1123,6 +1152,179 @@ defmodule MingaAntigravity.ProviderTest do
                    2_000
 
     assert_receive {:agent_provider_event, "req-streamed-diff", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "settles open tools with error ToolEnd before AgentEnd when turn finishes without closing them" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-unsettled-finish",
+               messages: [%{role: :user, content: "UNSETTLED_TOOLS_FINISH"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish", %Event.AgentStart{}}, 2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish",
+                    %Event.ToolStart{tool_call_id: "read-ok", name: "read_file"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish",
+                    %Event.ToolStart{tool_call_id: "read-dropped", name: "read_file"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish",
+                    %Event.ToolEnd{
+                      tool_call_id: "read-ok",
+                      outcome: :complete,
+                      result: "contents",
+                      is_error: false
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish",
+                    %Event.ToolUpdate{
+                      tool_call_id: "read-dropped",
+                      partial_result: "partial output"
+                    }},
+                   2_000
+
+    # Synthetic ToolEnd must arrive before AgentEnd and preserve the partial output.
+    assert_receive {:agent_provider_event, "req-unsettled-finish",
+                    %Event.ToolEnd{
+                      tool_call_id: "read-dropped",
+                      name: "read_file",
+                      outcome: :error,
+                      result:
+                        "partial output\n\nTurn ended before the provider reported this tool's completion.",
+                      is_error: true
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-finish", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "settles open tools before Error and AgentEnd when prompt RPC fails" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-unsettled-fail",
+               messages: [%{role: :user, content: "UNSETTLED_TOOL_FAIL"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-unsettled-fail",
+                    %Event.ToolStart{tool_call_id: "cmd-dropped", name: "run_command"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-fail",
+                    %Event.ToolEnd{
+                      tool_call_id: "cmd-dropped",
+                      name: "run_command",
+                      outcome: :error,
+                      result:
+                        "Turn failed before the provider reported this tool's completion: upstream reset",
+                      is_error: true
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-fail",
+                    %Event.Error{message: "upstream reset"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-unsettled-fail", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "emits cancelled ToolEnd when ACP reports status cancelled" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-cancel-tool",
+               messages: [%{role: :user, content: "CANCELLED_TOOL"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-cancel-tool",
+                    %Event.ToolStart{tool_call_id: "cmd-cancel", name: "run_command"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-cancel-tool",
+                    %Event.ToolEnd{
+                      tool_call_id: "cmd-cancel",
+                      name: "run_command",
+                      outcome: :cancelled,
+                      result: "cancelled by server",
+                      is_error: true
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-cancel-tool", %Event.AgentEnd{}}, 2_000
+
+    GenServer.stop(pid)
+  end
+
+  test "settles denied tool without ACP update using Session's expected result and clears denied_tool_calls across turns" do
+    {dir, wrapper} = setup_mock_acp()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-deny-no-end",
+               messages: [%{role: :user, content: "DENIED_TOOL_NO_END"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-deny-no-end",
+                    %Event.ToolApproval{tool_call_id: "tc-deny", reply_to: reply_to}},
+                   2_000
+
+    send(reply_to, {:tool_approval_response, "tc-deny", :reject})
+
+    assert_receive {:agent_provider_event, "req-deny-no-end",
+                    %Event.ToolEnd{
+                      tool_call_id: "tc-deny",
+                      name: "run_command",
+                      outcome: :denied,
+                      result: "Tool rejected by user",
+                      is_error: true
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-deny-no-end", %Event.AgentEnd{}}, 2_000
+
+    # Reusing the same toolCallId in a subsequent turn must not be misclassified as :denied.
+    assert :ok =
+             Provider.send_prompt(pid, %{
+               request_id: "req-reuse-id",
+               messages: [%{role: :user, content: "REUSE_DENIED_ID_COMPLETE"}]
+             })
+
+    assert_receive {:agent_provider_event, "req-reuse-id",
+                    %Event.ToolEnd{
+                      tool_call_id: "tc-deny",
+                      outcome: :complete,
+                      result: "ok",
+                      is_error: false
+                    }},
+                   2_000
+
+    assert_receive {:agent_provider_event, "req-reuse-id", %Event.AgentEnd{}}, 2_000
 
     GenServer.stop(pid)
   end

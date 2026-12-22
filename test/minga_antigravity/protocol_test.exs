@@ -992,6 +992,21 @@ defmodule MingaAntigravity.ProtocolTest do
       other = %{"CommandLine" => "mix test"}
       assert Protocol.normalize_tool_args("run_command", other) == other
     end
+
+    test "decodes cancelled and canceled tool_call_update statuses as terminal tool_end events" do
+      for status <- ["cancelled", "canceled"] do
+        assert {:tool_end, "c-cancel", "run_command", :cancelled, "aborted", true} =
+                 Protocol.decode_session_update(%{
+                   "update" => %{
+                     "sessionUpdate" => "tool_call_update",
+                     "toolCallId" => "c-cancel",
+                     "name" => "run_command",
+                     "status" => status,
+                     "rawOutput" => %{"output" => "aborted"}
+                   }
+                 })
+      end
+    end
   end
 
   defp decode_form(properties, schema_overrides \\ %{}) do

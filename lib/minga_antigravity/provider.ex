@@ -64,6 +64,7 @@ defmodule MingaAntigravity.Provider do
            question_request_module: module() | nil,
            denied_tool_calls: %{String.t() => true},
            tool_outputs: %{String.t() => String.t()},
+           active_tools: [{String.t(), String.t()}],
            models: [map()],
            catalog: [Models.entry()],
            initial_pending: %{String.t() => true},
@@ -199,6 +200,7 @@ defmodule MingaAntigravity.Provider do
         Keyword.get(opts, :question_request_module, @question_request_module),
       denied_tool_calls: %{},
       tool_outputs: %{},
+      active_tools: [],
       models: [],
       catalog: [],
       initial_pending: %{},
@@ -266,7 +268,9 @@ defmodule MingaAntigravity.Provider do
         cancelling_rpc_ids: cancelling,
         queued_prompt: nil,
         pending_permissions: %{},
-        tool_outputs: %{}
+        denied_tool_calls: %{},
+        tool_outputs: %{},
+        active_tools: []
     }
 
     {:reply, :ok, schedule_idle_timer(state)}
@@ -291,7 +295,8 @@ defmodule MingaAntigravity.Provider do
         queued_prompt: nil,
         pending_permissions: %{},
         denied_tool_calls: %{},
-        tool_outputs: %{}
+        tool_outputs: %{},
+        active_tools: []
     }
 
     case start_fresh_session(state) do
@@ -777,7 +782,12 @@ defmodule MingaAntigravity.Provider do
 
       {:tool_start, call_id, name, args} when is_binary(req_id) ->
         emit(state, req_id, %Event.ToolStart{tool_call_id: call_id, name: name, args: args})
-        %{state | tool_outputs: Map.delete(state.tool_outputs, call_id)}
+
+        %{
+          state
+          | tool_outputs: Map.delete(state.tool_outputs, call_id),
+            active_tools: record_active_tool(state.active_tools, call_id, name)
+        }
 
       {:tool_update, call_id, name, output} when is_binary(req_id) and output != "" ->
         emit(state, req_id, %Event.ToolUpdate{
@@ -789,15 +799,16 @@ defmodule MingaAntigravity.Provider do
         %{state | tool_outputs: Map.put(state.tool_outputs, call_id, output)}
 
       {:tool_end, call_id, name, status, output, is_error} when is_binary(req_id) ->
-        {outcome, denied} =
-          if Map.has_key?(state.denied_tool_calls, call_id) do
-            {:denied, Map.delete(state.denied_tool_calls, call_id)}
-          else
-            {if(status == :complete, do: :complete, else: :error), state.denied_tool_calls}
-          end
+        {outcome, denied} = resolve_tool_end_outcome(state.denied_tool_calls, call_id, status)
 
         {last_output, tool_outputs} = Map.pop(state.tool_outputs, call_id)
-        final_output = if output == "" and is_binary(last_output), do: last_output, else: output
+
+        final_output =
+          cond do
+            outcome == :denied -> "Tool rejected by user"
+            output == "" and is_binary(last_output) -> last_output
+            true -> output
+          end
 
         emit(state, req_id, %Event.ToolEnd{
           tool_call_id: call_id,
@@ -807,7 +818,12 @@ defmodule MingaAntigravity.Provider do
           is_error: is_error
         })
 
-        %{state | denied_tool_calls: denied, tool_outputs: tool_outputs}
+        %{
+          state
+          | denied_tool_calls: denied,
+            tool_outputs: tool_outputs,
+            active_tools: List.keydelete(state.active_tools, call_id, 0)
+        }
 
       {:context_usage, used, size} when is_binary(req_id) ->
         emit(state, req_id, %Event.ContextUsage{
@@ -916,7 +932,14 @@ defmodule MingaAntigravity.Provider do
 
   @spec finish_prompt_turn(state(), String.t(), map()) :: state()
   defp finish_prompt_turn(state, req_id, result) do
-    state = cancel_pending_questions(state)
+    state =
+      state
+      |> cancel_pending_questions()
+      |> settle_active_tools(
+        req_id,
+        "Turn ended before the provider reported this tool's completion."
+      )
+
     usage = parse_usage(Map.get(result, "usage"))
     emit(state, req_id, %Event.AgentEnd{usage: usage})
 
@@ -926,14 +949,23 @@ defmodule MingaAntigravity.Provider do
         active_prompt_rpc_id: nil,
         token_usage: usage || state.token_usage,
         pending_permissions: %{},
-        tool_outputs: %{}
+        denied_tool_calls: %{},
+        tool_outputs: %{},
+        active_tools: []
     }
     |> schedule_idle_timer()
   end
 
   @spec fail_prompt_turn(state(), String.t(), Event.error_kind(), String.t()) :: state()
   defp fail_prompt_turn(state, req_id, kind, message) do
-    state = cancel_pending_questions(state)
+    state =
+      state
+      |> cancel_pending_questions()
+      |> settle_active_tools(
+        req_id,
+        "Turn failed before the provider reported this tool's completion: #{message}"
+      )
+
     emit(state, req_id, %Event.Error{message: message, kind: kind, provider: "antigravity"})
 
     emit(state, req_id, %Event.AgentEnd{usage: nil})
@@ -943,9 +975,89 @@ defmodule MingaAntigravity.Provider do
       | active_request_id: nil,
         active_prompt_rpc_id: nil,
         pending_permissions: %{},
-        tool_outputs: %{}
+        denied_tool_calls: %{},
+        tool_outputs: %{},
+        active_tools: []
     }
     |> schedule_idle_timer()
+  end
+
+  @spec record_active_tool([{String.t(), String.t()}], String.t(), String.t()) :: [
+          {String.t(), String.t()}
+        ]
+  defp record_active_tool(active_tools, "", _name), do: active_tools
+
+  defp record_active_tool(active_tools, call_id, name) do
+    if List.keymember?(active_tools, call_id, 0) do
+      List.keyreplace(active_tools, call_id, 0, {call_id, name})
+    else
+      active_tools ++ [{call_id, name}]
+    end
+  end
+
+  @spec resolve_tool_end_outcome(
+          %{String.t() => true},
+          String.t(),
+          :complete | :failed | :cancelled
+        ) :: {:complete | :denied | :cancelled | :error, %{String.t() => true}}
+  defp resolve_tool_end_outcome(denied_tool_calls, call_id, status) do
+    if Map.has_key?(denied_tool_calls, call_id) do
+      {:denied, Map.delete(denied_tool_calls, call_id)}
+    else
+      outcome =
+        case status do
+          :complete -> :complete
+          :cancelled -> :cancelled
+          :failed -> :error
+        end
+
+      {outcome, denied_tool_calls}
+    end
+  end
+
+  @spec settle_active_tools(state(), String.t(), String.t()) :: state()
+  defp settle_active_tools(%{active_tools: []} = state, _req_id, _fallback_message), do: state
+
+  defp settle_active_tools(state, req_id, fallback_message) do
+    {denied, tool_outputs} =
+      Enum.reduce(
+        state.active_tools,
+        {state.denied_tool_calls, state.tool_outputs},
+        fn {call_id, name}, {denied_acc, outputs_acc} ->
+          {outcome, next_denied} =
+            if Map.has_key?(denied_acc, call_id) do
+              {:denied, Map.delete(denied_acc, call_id)}
+            else
+              {:error, denied_acc}
+            end
+
+          {last_output, next_outputs} = Map.pop(outputs_acc, call_id)
+
+          result =
+            cond do
+              outcome == :denied ->
+                "Tool rejected by user"
+
+              is_binary(last_output) and last_output != "" ->
+                last_output <> "\n\n" <> fallback_message
+
+              true ->
+                fallback_message
+            end
+
+          emit(state, req_id, %Event.ToolEnd{
+            tool_call_id: call_id,
+            name: name,
+            outcome: outcome,
+            result: result,
+            is_error: true
+          })
+
+          {next_denied, next_outputs}
+        end
+      )
+
+    %{state | active_tools: [], denied_tool_calls: denied, tool_outputs: tool_outputs}
   end
 
   @spec fail_active_request(state(), Event.error_kind(), String.t()) :: state()
