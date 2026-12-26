@@ -109,7 +109,7 @@ defmodule MingaAntigravity do
                id: @provider_id,
                module: MingaAntigravity.Provider,
                display_name: @display_name,
-               capabilities: [:streaming, :tools, :thinking, :model_switching]
+               capabilities: [:streaming, :tools, :thinking, :model_switching, :images]
              ),
            :ok <- Minga.Extension.Providers.report_status(reporter, status) do
         :persistent_term.put({__MODULE__, :reporter}, reporter)
