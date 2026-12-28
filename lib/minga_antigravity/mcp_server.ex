@@ -7,8 +7,10 @@ defmodule MingaAntigravity.MCPServer do
 
   use GenServer
 
+  alias MingaAgent.Provider.Help
   alias MingaAntigravity.IDEBackend
 
+  @help_name "minga_help"
   @max_body_bytes 262_144
   @supported_protocol_versions ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
   @default_protocol_version "2025-11-25"
@@ -19,12 +21,18 @@ defmodule MingaAntigravity.MCPServer do
           port: :inet.port_number()
         }
 
+  @typep help_context :: {module(), pid(), Help.binding()}
+  @typep tool_result :: {:ok, term()} | {:error, term()}
+
   @typep state :: %{
            listen_socket: :gen_tcp.socket(),
            port: :inet.port_number(),
            token: String.t(),
            backend: module(),
            ctx: IDEBackend.context(),
+           help: help_context() | nil,
+           request_id: String.t() | nil,
+           help_calls: %{pid() => {reference(), GenServer.from()}},
            tracked_jobs: MapSet.t(String.t()),
            acceptor_pid: pid()
          }
@@ -41,6 +49,14 @@ defmodule MingaAntigravity.MCPServer do
     GenServer.call(server, :endpoint)
   end
 
+  @doc "Binds Help calls to the dispatched Minga request, retiring calls from the previous turn."
+  @spec set_request(GenServer.server(), String.t() | nil) :: :ok
+  def set_request(server, request_id), do: GenServer.cast(server, {:set_request, request_id})
+
+  @doc "Retires the endpoint and cancels its outstanding Help calls and jobs."
+  @spec retire(GenServer.server()) :: :ok
+  def retire(server), do: GenServer.cast(server, :retire)
+
   @impl GenServer
   @spec init(keyword()) :: {:ok, state()} | {:stop, term()}
   def init(opts) do
@@ -48,6 +64,7 @@ defmodule MingaAntigravity.MCPServer do
     workdir = Keyword.get(opts, :workdir) || File.cwd!()
     session_pid = Keyword.get(opts, :session_pid)
     backend = Keyword.get(opts, :backend, IDEBackend)
+    help = help_context(Keyword.get(opts, :help_module, Help), session_pid, opts[:help_binding])
     token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
 
     listen_opts = [
@@ -71,6 +88,9 @@ defmodule MingaAntigravity.MCPServer do
            token: token,
            backend: backend,
            ctx: %{workdir: workdir, session_pid: session_pid},
+           help: help,
+           request_id: nil,
+           help_calls: %{},
            tracked_jobs: MapSet.new(),
            acceptor_pid: acceptor_pid
          }}
@@ -91,12 +111,55 @@ defmodule MingaAntigravity.MCPServer do
     {:reply, info, state}
   end
 
+  def handle_call(:help_context, _from, state), do: {:reply, state.help, state}
+
+  def handle_call({:call_tool, @help_name, _args}, _from, %{help: nil} = state) do
+    {:reply, {:error, "Unknown tool: #{@help_name}"}, state}
+  end
+
+  def handle_call({:call_tool, @help_name, _args}, _from, %{request_id: nil} = state) do
+    {:reply, {:error, :stale_request}, state}
+  end
+
+  def handle_call({:call_tool, @help_name, args}, from, state) do
+    {module, session, binding} = state.help
+    request_id = state.request_id
+    server = self()
+
+    {worker, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          result = module.call_for_session(session, binding, request_id, @help_name, args)
+          send(server, {:help_result, self(), result})
+        end,
+        [:link, :monitor]
+      )
+
+    {:noreply, %{state | help_calls: Map.put(state.help_calls, worker, {monitor, from})}}
+  end
+
   def handle_call({:call_tool, name, args}, _from, state) do
     {result, next_state} = dispatch_tool(name, args, state)
     {:reply, result, next_state}
   end
 
   @impl GenServer
+  def handle_cast({:set_request, request_id}, state) do
+    retire_help_calls(state)
+    {:noreply, %{state | request_id: request_id, help_calls: %{}}}
+  end
+
+  def handle_cast(:retire, state), do: {:stop, :normal, state}
+
+  @impl GenServer
+  def handle_info({:help_result, worker, result}, state) do
+    {:noreply, settle_help_call(state, worker, result)}
+  end
+
+  def handle_info({:DOWN, _monitor, :process, worker, _reason}, state) do
+    {:noreply, settle_help_call(state, worker, {:error, :lookup_interrupted})}
+  end
+
   def handle_info({:EXIT, pid, _reason}, %{acceptor_pid: pid} = state) do
     {:noreply, state}
   end
@@ -104,7 +167,11 @@ defmodule MingaAntigravity.MCPServer do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl GenServer
+  def format_status(status), do: Map.update!(status, :state, &Map.delete(&1, :help))
+
+  @impl GenServer
   def terminate(_reason, state) do
+    retire_help_calls(state)
     :gen_tcp.close(state.listen_socket)
 
     Enum.each(state.tracked_jobs, fn job_id ->
@@ -116,6 +183,38 @@ defmodule MingaAntigravity.MCPServer do
     end)
 
     :ok
+  end
+
+  @spec help_context(module(), pid() | nil, Help.binding() | nil) :: help_context() | nil
+  defp help_context(module, session, binding) when is_pid(session) and is_reference(binding) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :list_for_session, 2) and
+         function_exported?(module, :call_for_session, 5) do
+      {module, session, binding}
+    end
+  end
+
+  defp help_context(_module, _session, _binding), do: nil
+
+  @spec settle_help_call(state(), pid(), tool_result()) :: state()
+  defp settle_help_call(state, worker, result) do
+    case Map.pop(state.help_calls, worker) do
+      {{monitor, from}, calls} ->
+        Process.demonitor(monitor, [:flush])
+        GenServer.reply(from, result)
+        %{state | help_calls: calls}
+
+      {nil, _calls} ->
+        state
+    end
+  end
+
+  @spec retire_help_calls(state()) :: :ok
+  defp retire_help_calls(state) do
+    Enum.each(state.help_calls, fn {worker, {monitor, from}} ->
+      Process.demonitor(monitor, [:flush])
+      Process.exit(worker, :kill)
+      GenServer.reply(from, {:error, :stale_invocation})
+    end)
   end
 
   @spec accept_loop(:gen_tcp.socket(), pid(), String.t()) :: no_return() | :ok
@@ -217,15 +316,16 @@ defmodule MingaAntigravity.MCPServer do
     rpc_result(id, %{})
   end
 
-  defp handle_rpc_request(_server_pid, id, "tools/list", _params) do
-    rpc_result(id, %{"tools" => tool_definitions()})
+  defp handle_rpc_request(server_pid, id, "tools/list", _params) do
+    help = server_pid |> GenServer.call(:help_context) |> help_definitions()
+    rpc_result(id, %{"tools" => tool_definitions() ++ help})
   end
 
-  defp handle_rpc_request(server_pid, id, "tools/call", params) do
+  defp handle_rpc_request(server_pid, id, "tools/call", params) when is_map(params) do
     name = Map.get(params, "name", "")
     args = Map.get(params, "arguments", %{})
 
-    case GenServer.call(server_pid, {:call_tool, name, args}, 30_000) do
+    case call_tool(server_pid, name, args) do
       {:ok, payload} ->
         rpc_result(id, %{
           "content" => [%{"type" => "text", "text" => JSON.encode!(payload)}]
@@ -233,18 +333,50 @@ defmodule MingaAntigravity.MCPServer do
 
       {:error, reason} ->
         rpc_result(id, %{
-          "content" => [%{"type" => "text", "text" => to_string(reason)}],
+          "content" => [%{"type" => "text", "text" => tool_error_text(reason)}],
           "isError" => true
         })
     end
+  end
+
+  defp handle_rpc_request(_server_pid, id, "tools/call", _params) do
+    rpc_error(id, -32_602, "Invalid params")
   end
 
   defp handle_rpc_request(_server_pid, id, method, _params) do
     rpc_error(id, -32_601, "Method not found: #{method}")
   end
 
-  @spec dispatch_tool(String.t(), map(), state()) ::
-          {{:ok, term()} | {:error, String.t()}, state()}
+  @spec call_tool(pid(), term(), term()) :: tool_result()
+  defp call_tool(server, @help_name, args) do
+    # The host owns the approval deadline. The connection waits for its result or endpoint teardown.
+    GenServer.call(server, {:call_tool, @help_name, args}, :infinity)
+  catch
+    :exit, _reason -> {:error, :session_unavailable}
+  end
+
+  defp call_tool(server, name, args) when is_binary(name) and is_map(args),
+    do: GenServer.call(server, {:call_tool, name, args}, 30_000)
+
+  defp call_tool(_server, _name, _args), do: {:error, :invalid_arguments}
+
+  @spec tool_error_text(term()) :: String.t()
+  defp tool_error_text(reason) when is_binary(reason) or is_atom(reason), do: to_string(reason)
+  defp tool_error_text(_reason), do: "Tool call failed"
+
+  @spec help_definitions(help_context() | nil) :: [map()]
+  defp help_definitions(nil), do: []
+
+  defp help_definitions({module, session, binding}) do
+    with {:ok, descriptors} when is_list(descriptors) <- module.list_for_session(session, binding),
+         [help] <- Enum.filter(descriptors, &match?(%{"name" => @help_name}, &1)) do
+      [help]
+    else
+      _unavailable_or_duplicate -> []
+    end
+  end
+
+  @spec dispatch_tool(String.t(), map(), state()) :: {tool_result(), state()}
   defp dispatch_tool("minga_list_buffers", _args, state) do
     {state.backend.list_buffers(state.ctx), state}
   end
@@ -363,7 +495,7 @@ defmodule MingaAntigravity.MCPServer do
   defp read_until_headers_end(socket, acc) do
     case :binary.match(acc, "\r\n\r\n") do
       {pos, 4} ->
-        <<raw_headers::binary-size(pos), 13, 10, 13, 10, rest::binary>> = acc
+        <<raw_headers::binary-size(^pos), 13, 10, 13, 10, rest::binary>> = acc
         {:ok, raw_headers, rest}
 
       :nomatch ->
@@ -436,7 +568,7 @@ defmodule MingaAntigravity.MCPServer do
   @spec read_exact_bytes(:gen_tcp.socket(), binary(), non_neg_integer()) ::
           {:ok, binary()} | {:error, term()}
   defp read_exact_bytes(_socket, buf, len) when byte_size(buf) >= len do
-    <<body::binary-size(len), _extra::binary>> = buf
+    <<body::binary-size(^len), _extra::binary>> = buf
     {:ok, body}
   end
 
@@ -452,7 +584,7 @@ defmodule MingaAntigravity.MCPServer do
   defp read_chunked_body(socket, buf, acc) do
     case :binary.match(buf, "\r\n") do
       {pos, 2} ->
-        <<size_hex::binary-size(pos), 13, 10, rest::binary>> = buf
+        <<size_hex::binary-size(^pos), 13, 10, rest::binary>> = buf
         size_str = size_hex |> String.split(";", parts: 2) |> hd() |> String.trim()
 
         case Integer.parse(size_str, 16) do
@@ -464,7 +596,7 @@ defmodule MingaAntigravity.MCPServer do
               {:error, :payload_too_large}
             else
               with {:ok, chunk_and_rest} <- ensure_bytes(socket, rest, chunk_size + 2) do
-                <<chunk::binary-size(chunk_size), 13, 10, next_rest::binary>> = chunk_and_rest
+                <<chunk::binary-size(^chunk_size), 13, 10, next_rest::binary>> = chunk_and_rest
                 read_chunked_body(socket, next_rest, acc <> chunk)
               end
             end

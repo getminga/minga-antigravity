@@ -12,6 +12,7 @@ defmodule MingaAntigravity.Provider do
   require Logger
 
   alias MingaAgent.Event
+  alias MingaAgent.Provider.Help
   alias MingaAgent.TurnUsage
   alias MingaAntigravity.IDEBackend
   alias MingaAntigravity.MCPServer
@@ -29,7 +30,7 @@ defmodule MingaAntigravity.Provider do
            {:init, GenServer.from() | nil}
            | {:session_new, GenServer.from() | nil}
            | {:session_resume, String.t(), :resume | :load}
-           | {:session_fork, GenServer.from()}
+           | {:session_fork, GenServer.from(), pid() | nil}
            | {:prompt, String.t()}
            | {:config_option, GenServer.from(), String.t(), String.t(), term()}
            | {:initial_config, String.t(), String.t(), String.t() | nil}
@@ -56,6 +57,8 @@ defmodule MingaAntigravity.Provider do
            ide_mcp?: boolean(),
            mcp_backend: module(),
            mcp_server: pid() | nil,
+           help_binding: Help.binding() | nil,
+           help_module: module(),
            active_request_id: String.t() | nil,
            active_prompt_rpc_id: Protocol.rpc_id() | nil,
            cancelling_rpc_ids: %{Protocol.rpc_id() => true},
@@ -191,6 +194,8 @@ defmodule MingaAntigravity.Provider do
       ide_mcp?: ide_mcp?,
       mcp_backend: mcp_backend,
       mcp_server: nil,
+      help_binding: Keyword.get(opts, :help_binding),
+      help_module: Keyword.get(opts, :help_module, Help),
       active_request_id: nil,
       active_prompt_rpc_id: nil,
       cancelling_rpc_ids: %{},
@@ -250,6 +255,7 @@ defmodule MingaAntigravity.Provider do
   end
 
   def handle_call({:abort, request_id}, _from, %{active_request_id: request_id} = state) do
+    set_help_request(state, nil)
     state = cancel_pending_questions(state)
 
     cancelling =
@@ -279,7 +285,13 @@ defmodule MingaAntigravity.Provider do
   def handle_call({:abort, _other_request_id}, _from, state), do: {:reply, :ok, state}
 
   def handle_call(:new_session, _from, state) do
-    state = state |> cancel_idle_timer() |> cancel_pending_questions()
+    state =
+      state
+      |> cancel_idle_timer()
+      |> cancel_pending_questions()
+      |> retire_mcp_server()
+      |> retire_pending_session_rpcs()
+
     if is_binary(state.active_request_id), do: send_session_cancel(state)
 
     state = %{
@@ -312,6 +324,7 @@ defmodule MingaAntigravity.Provider do
   def handle_call(:fork_session, from, state) do
     if fork_supported?(state) do
       state = cancel_idle_timer(state)
+      fork = ensure_mcp_server_started(%{state | mcp_server: nil})
 
       state =
         send_rpc(
@@ -320,9 +333,9 @@ defmodule MingaAntigravity.Provider do
           Protocol.session_fork_params(
             state.acp_session_id,
             state.workdir,
-            mcp_servers_for_session(state)
+            mcp_servers_for_session(fork)
           ),
-          {:session_fork, from}
+          {:session_fork, from, fork.mcp_server}
         )
 
       {:noreply, state}
@@ -471,14 +484,13 @@ defmodule MingaAntigravity.Provider do
     if state.active_request_id == nil and state.queued_prompt == nil and is_port(state.port) do
       close_port_safely(state.port)
       ensure_os_pid_exited(state.os_pid)
-      stop_mcp_server(state.mcp_server)
+      state = state |> retire_mcp_server() |> retire_pending_session_rpcs()
 
       {:noreply,
        %{
          state
          | port: nil,
            os_pid: nil,
-           mcp_server: nil,
            acp_session_id: nil,
            pending_rpcs: %{},
            initial_pending: %{},
@@ -494,11 +506,15 @@ defmodule MingaAntigravity.Provider do
 
   @impl GenServer
   def terminate(_reason, state) do
+    retire_mcp_server(state)
+    retire_pending_session_rpcs(state)
     if is_port(state.port), do: close_port_safely(state.port)
     ensure_os_pid_exited(state.os_pid)
-    stop_mcp_server(state.mcp_server)
     :ok
   end
+
+  @impl GenServer
+  def format_status(status), do: Map.update!(status, :state, &Map.delete(&1, :help_binding))
 
   @spec handle_stdout_line(state(), String.t()) :: state()
   defp handle_stdout_line(state, line) do
@@ -556,12 +572,14 @@ defmodule MingaAntigravity.Provider do
       {{:session_resume, target_id, method}, {:error, err}} ->
         handle_resume_error(state, target_id, method, err)
 
-      {{:session_fork, from}, {:ok, result}} ->
-        state = on_session_created(state, result)
+      {{:session_fork, from, server}, {:ok, result}} ->
+        state = retire_mcp_server(state)
+        state = on_session_created(%{state | mcp_server: server}, result)
         GenServer.reply(from, {:ok, state.acp_session_id})
         state
 
-      {{:session_fork, from}, {:error, err}} ->
+      {{:session_fork, from, server}, {:error, err}} ->
+        if server, do: MCPServer.retire(server)
         GenServer.reply(from, {:error, format_rpc_error(err)})
         schedule_idle_timer(state)
 
@@ -624,6 +642,7 @@ defmodule MingaAntigravity.Provider do
 
   @spec start_or_resume_session(state()) :: state()
   defp start_or_resume_session(state) do
+    state = ensure_mcp_server_started(state)
     mcp_servers = mcp_servers_for_session(state)
 
     case state.resume_session_id || state.last_acp_session_id do
@@ -675,6 +694,8 @@ defmodule MingaAntigravity.Provider do
   @spec handle_resume_error(state(), String.t(), :resume | :load, map()) :: state()
   defp handle_resume_error(state, target_id, :resume, err) do
     if load_supported?(state) do
+      state = state |> retire_mcp_server() |> ensure_mcp_server_started()
+
       send_rpc(
         %{state | replaying?: true},
         "session/load",
@@ -692,6 +713,7 @@ defmodule MingaAntigravity.Provider do
 
   @spec fallback_to_new_session(state(), String.t(), map()) :: state()
   defp fallback_to_new_session(state, target_id, err) do
+    state = state |> retire_mcp_server() |> ensure_mcp_server_started()
     state = %{state | replaying?: false, resume_session_id: nil, last_acp_session_id: nil}
 
     emit(state, state.active_request_id || "system", %Event.SystemMessage{
@@ -932,6 +954,8 @@ defmodule MingaAntigravity.Provider do
 
   @spec finish_prompt_turn(state(), String.t(), map()) :: state()
   defp finish_prompt_turn(state, req_id, result) do
+    set_help_request(state, nil)
+
     state =
       state
       |> cancel_pending_questions()
@@ -958,6 +982,8 @@ defmodule MingaAntigravity.Provider do
 
   @spec fail_prompt_turn(state(), String.t(), Event.error_kind(), String.t()) :: state()
   defp fail_prompt_turn(state, req_id, kind, message) do
+    set_help_request(state, nil)
+
     state =
       state
       |> cancel_pending_questions()
@@ -1094,6 +1120,7 @@ defmodule MingaAntigravity.Provider do
 
     rpc_id = state.next_id
     params = Protocol.session_prompt_blocks_params(state.acp_session_id, final_blocks)
+    set_help_request(state, req_id)
     state = send_rpc(state, "session/prompt", params, {:prompt, req_id})
     %{state | active_request_id: req_id, active_prompt_rpc_id: rpc_id}
   end
@@ -1246,10 +1273,20 @@ defmodule MingaAntigravity.Provider do
 
   @spec start_fresh_session(state()) :: {:ok, state()} | {:error, term()}
   defp start_fresh_session(%{port: port, next_id: id} = state) when is_port(port) do
-    params = Protocol.session_new_params(state.workdir, mcp_servers_for_session(state))
+    if Enum.any?(state.pending_rpcs, fn {_id, rpc} -> match?({:init, _from}, rpc) end) do
+      {:ok, state}
+    else
+      state = ensure_mcp_server_started(state)
+      params = Protocol.session_new_params(state.workdir, mcp_servers_for_session(state))
 
-    with :ok <- safe_port_command(port, Protocol.encode_request(id, "session/new", params)) do
-      {:ok, track_rpc(state, id, {:session_new, nil})}
+      case safe_port_command(port, Protocol.encode_request(id, "session/new", params)) do
+        :ok ->
+          {:ok, track_rpc(state, id, {:session_new, nil})}
+
+        {:error, _reason} = error ->
+          retire_mcp_server(state)
+          error
+      end
     end
   end
 
@@ -1365,11 +1402,15 @@ defmodule MingaAntigravity.Provider do
   defp ensure_subprocess_started(%{port: port} = state) when is_port(port), do: {:ok, state}
 
   defp ensure_subprocess_started(state) do
-    state = ensure_mcp_server_started(state)
-
     case open_port(state.binary, state.args, state.workdir) do
       {:ok, port} ->
-        state = %{state | port: port, os_pid: port_os_pid(port), line_buffer: []}
+        state = %{
+          state
+          | port: port,
+            os_pid: port_os_pid(port),
+            line_buffer: [],
+            capabilities: %{}
+        }
 
         init_params =
           Protocol.initialize_params(elicitation?: question_events_supported?(state))
@@ -1378,7 +1419,6 @@ defmodule MingaAntigravity.Provider do
         {:ok, state}
 
       {:error, reason} ->
-        stop_mcp_server(state.mcp_server)
         {:error, reason}
     end
   end
@@ -1387,29 +1427,58 @@ defmodule MingaAntigravity.Provider do
   defp ensure_mcp_server_started(%{ide_mcp?: false} = state), do: state
   defp ensure_mcp_server_started(%{mcp_server: pid} = state) when is_pid(pid), do: state
 
-  defp ensure_mcp_server_started(state) do
+  defp ensure_mcp_server_started(
+         %{capabilities: %{"mcpCapabilities" => %{"http" => true}}} = state
+       ) do
     case MCPServer.start_link(
            workdir: state.workdir,
            session_pid: state.subscriber,
-           backend: state.mcp_backend
+           backend: state.mcp_backend,
+           help_binding: state.help_binding,
+           help_module: state.help_module
          ) do
       {:ok, pid} -> %{state | mcp_server: pid}
       {:error, _reason} -> state
     end
   end
 
-  @spec stop_mcp_server(pid() | nil) :: :ok
-  defp stop_mcp_server(nil), do: :ok
+  defp ensure_mcp_server_started(state), do: state
 
-  defp stop_mcp_server(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      GenServer.stop(pid, :normal, 5_000)
-    end
-
-    :ok
-  catch
-    :exit, _reason -> :ok
+  @spec retire_mcp_server(state()) :: state()
+  defp retire_mcp_server(%{mcp_server: pid} = state) when is_pid(pid) do
+    MCPServer.retire(pid)
+    %{state | mcp_server: nil}
   end
+
+  defp retire_mcp_server(state), do: state
+
+  @spec retire_pending_session_rpcs(state()) :: state()
+  defp retire_pending_session_rpcs(state) do
+    pending_rpcs =
+      Map.reject(state.pending_rpcs, fn
+        {_id, {:session_fork, from, server}} ->
+          if server, do: MCPServer.retire(server)
+          GenServer.reply(from, {:error, :session_replaced})
+          true
+
+        {_id, {:session_new, _from}} ->
+          true
+
+        {_id, {:session_resume, _sid, _method}} ->
+          true
+
+        {_id, _rpc} ->
+          false
+      end)
+
+    %{state | pending_rpcs: pending_rpcs}
+  end
+
+  @spec set_help_request(state(), String.t() | nil) :: :ok
+  defp set_help_request(%{mcp_server: pid}, request_id) when is_pid(pid),
+    do: MCPServer.set_request(pid, request_id)
+
+  defp set_help_request(_state, _request_id), do: :ok
 
   @spec mcp_servers_for_session(state()) :: [map()]
   defp mcp_servers_for_session(%{capabilities: caps, mcp_server: pid}) when is_pid(pid) do

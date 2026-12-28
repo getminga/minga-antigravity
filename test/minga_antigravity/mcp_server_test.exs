@@ -2,6 +2,12 @@ defmodule MingaAntigravity.MCPServerTest do
   use ExUnit.Case, async: true
 
   alias MingaAntigravity.MCPServer
+  alias MingaAntigravity.Test.HelpHost
+  alias MingaAntigravity.Test.HTTPClient
+
+  import MingaAntigravity.Test.HTTPClient, only: [post: 4]
+
+  @command_query %{"query" => "Minga.Config.command/3"}
 
   defmodule FakeBackend do
     def list_buffers(%{workdir: workdir}) do
@@ -51,8 +57,8 @@ defmodule MingaAntigravity.MCPServerTest do
        ]}
     end
 
-    def start_job(_ctx, command, _opts) do
-      send(self_or_test_pid(), {:backend_start_job, command})
+    def start_job(%{session_pid: pid}, command, _opts) do
+      send(pid, {:backend_start_job, command})
       {:ok, %{job_id: "job-42", command: command, cwd: "/proj", status: "running"}}
     end
 
@@ -75,27 +81,13 @@ defmodule MingaAntigravity.MCPServerTest do
       {:ok, %{job_id: job_id, status: "running", exit_code: nil, output: "Running tests..."}}
     end
 
-    def cancel_job(_ctx, job_id) do
-      if pid = Process.get(:test_notify_pid) do
-        send(pid, {:backend_cancel_job, job_id})
-      else
-        if pid = :persistent_term.get({__MODULE__, :notify_pid}, nil) do
-          send(pid, {:backend_cancel_job, job_id})
-        end
-      end
-
+    def cancel_job(%{session_pid: pid}, job_id) do
+      send(pid, {:backend_cancel_job, job_id})
       {:ok, %{job_id: job_id, status: "cancelled"}}
-    end
-
-    defp self_or_test_pid do
-      :persistent_term.get({__MODULE__, :notify_pid}, self())
     end
   end
 
   setup do
-    :persistent_term.put({FakeBackend, :notify_pid}, self())
-    on_exit(fn -> :persistent_term.erase({FakeBackend, :notify_pid}) end)
-
     {:ok, server} =
       MCPServer.start_link(
         workdir: "/proj",
@@ -110,8 +102,8 @@ defmodule MingaAntigravity.MCPServerTest do
   test "rejects missing or invalid bearer token with 401", %{endpoint: endpoint} do
     body = JSON.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => "ping", "params" => %{}})
 
-    assert {401, _headers, "Unauthorized"} = http_post(endpoint.port, "/mcp", body, nil)
-    assert {401, _headers, "Unauthorized"} = http_post(endpoint.port, "/mcp", body, "wrong-token")
+    assert {401, _headers, "Unauthorized"} = post(endpoint.port, "/mcp", body, nil)
+    assert {401, _headers, "Unauthorized"} = post(endpoint.port, "/mcp", body, "wrong-token")
   end
 
   test "handles initialize, ping, notifications/initialized, and tools/list", %{
@@ -125,7 +117,7 @@ defmodule MingaAntigravity.MCPServerTest do
         "params" => %{"protocolVersion" => "2025-11-25"}
       })
 
-    assert {200, _headers, init_body} = http_post(endpoint.port, "/mcp", init_req, endpoint.token)
+    assert {200, _headers, init_body} = post(endpoint.port, "/mcp", init_req, endpoint.token)
     init_resp = JSON.decode!(init_body)
     assert init_resp["id"] == 1
     assert init_resp["result"]["protocolVersion"] == "2025-11-25"
@@ -138,16 +130,16 @@ defmodule MingaAntigravity.MCPServerTest do
         "params" => %{}
       })
 
-    assert {202, _headers, ""} = http_post(endpoint.port, "/mcp", notif, endpoint.token)
+    assert {202, _headers, ""} = post(endpoint.port, "/mcp", notif, endpoint.token)
 
     ping_req = JSON.encode!(%{"jsonrpc" => "2.0", "id" => 2, "method" => "ping", "params" => %{}})
-    assert {200, _headers, ping_body} = http_post(endpoint.port, "/mcp", ping_req, endpoint.token)
+    assert {200, _headers, ping_body} = post(endpoint.port, "/mcp", ping_req, endpoint.token)
     assert JSON.decode!(ping_body)["result"] == %{}
 
     list_req =
       JSON.encode!(%{"jsonrpc" => "2.0", "id" => 3, "method" => "tools/list", "params" => %{}})
 
-    assert {200, _headers, list_body} = http_post(endpoint.port, "/mcp", list_req, endpoint.token)
+    assert {200, _headers, list_body} = post(endpoint.port, "/mcp", list_req, endpoint.token)
     tools = JSON.decode!(list_body)["result"]["tools"]
     names = Enum.map(tools, & &1["name"])
 
@@ -225,42 +217,162 @@ defmodule MingaAntigravity.MCPServerTest do
     assert_received {:backend_cancel_job, "job-42"}
   end
 
-  defp call_tool(endpoint, id, name, args) do
-    req =
-      JSON.encode!(%{
-        "jsonrpc" => "2.0",
-        "id" => id,
-        "method" => "tools/call",
-        "params" => %{"name" => name, "arguments" => args}
-      })
+  test "uses the host's Help definition and returns the core answers unchanged", %{
+    endpoint: unbound
+  } do
+    {server, endpoint, host} = help_endpoint()
+    private_tools = listed_tools(unbound)
+    assert listed_tools(endpoint) == private_tools ++ [HelpHost.descriptor()]
 
-    assert {200, _headers, body} = http_post(endpoint.port, "/mcp", req, endpoint.token)
-    JSON.decode!(body)["result"]
-  end
+    assert_help_error(
+      HTTPClient.tool(endpoint, "before-turn", "minga_help", @command_query),
+      "stale_request"
+    )
 
-  defp http_post(port, path, body, token) do
-    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    :ok = MCPServer.set_request(server, "request-minga")
 
-    auth_header =
-      if is_binary(token), do: "Authorization: Bearer #{token}\r\n", else: ""
-
-    req =
-      "POST #{path} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\nContent-Type: application/json\r\n#{auth_header}Content-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n#{body}"
-
-    :ok = :gen_tcp.send(socket, req)
-    raw = recv_all(socket, <<>>)
-    :gen_tcp.close(socket)
-
-    [head, resp_body] = String.split(raw, "\r\n\r\n", parts: 2)
-    [status_line | header_lines] = String.split(head, "\r\n")
-    [_, code_str | _] = String.split(status_line, " ")
-    {String.to_integer(code_str), header_lines, resp_body}
-  end
-
-  defp recv_all(socket, acc) do
-    case :gen_tcp.recv(socket, 0, 2_000) do
-      {:ok, chunk} -> recv_all(socket, acc <> chunk)
-      {:error, :closed} -> acc
+    for {query, expected} <- HelpHost.answers() do
+      response = HTTPClient.tool(endpoint, "rpc-#{query}", "minga_help", %{"query" => query})
+      assert help_payload(response, "rpc-#{query}") == expected
+      assert_receive {:help_lookup, ^host, "request-minga", %{"query" => ^query}}
     end
+
+    response = HTTPClient.tool(endpoint, "malformed", "minga_help", %{"query" => 5})
+    assert_help_error(response, "invalid_arguments")
+    assert_receive {:help_lookup, ^host, "request-minga", %{"query" => 5}}
+
+    for name <- ["run_command", "start_session"] do
+      response = HTTPClient.tool(endpoint, "unknown", name, %{})
+      assert_help_error(response, "Unknown tool: #{name}")
+    end
+
+    :ok = HelpHost.set_policy(host, :unavailable)
+    response = HTTPClient.tool(endpoint, "missing-docs", "minga_help", @command_query)
+    assert help_payload(response, "missing-docs") == HelpHost.unavailable()
+
+    for policy <- [:duplicate, :empty_allowlist] do
+      :ok = HelpHost.set_policy(host, policy)
+      assert listed_tools(endpoint) == private_tools
+    end
+
+    assert_help_error(
+      HTTPClient.tool(endpoint, "denied", "minga_help", @command_query),
+      "tool_not_permitted"
+    )
+  end
+
+  test "omits Help when the host lacks the shared contract", %{endpoint: unbound} do
+    for {host, error} <- [
+          {MingaAgent.Provider.Help, "host_required"},
+          {MingaAntigravity.IDEBackend, "Unknown tool: minga_help"}
+        ] do
+      {server, endpoint, _fake} = help_endpoint(help_module: host)
+      assert listed_tools(endpoint) == listed_tools(unbound)
+      :ok = MCPServer.set_request(server, "request-minga")
+
+      assert_help_error(
+        HTTPClient.tool(endpoint, "missing-host", "minga_help", @command_query),
+        error
+      )
+    end
+  end
+
+  test "returns approval denial and rechecks permission when approval was pending" do
+    {server, endpoint, host} = help_endpoint(policy: :approval)
+    :ok = MCPServer.set_request(server, "request-minga")
+
+    rejected =
+      Task.async(fn -> HTTPClient.tool(endpoint, "rejected", "minga_help", @command_query) end)
+
+    assert_receive {:help_pending, ^host, worker, "request-minga", @command_query, _since}, 2_000
+    :ok = HelpHost.decide(host, worker, :reject)
+    assert_help_error(Task.await(rejected), "approval_rejected")
+
+    revoked =
+      Task.async(fn -> HTTPClient.tool(endpoint, "revoked", "minga_help", @command_query) end)
+
+    assert_receive {:help_pending, ^host, worker, "request-minga", @command_query, _since}, 2_000
+    :ok = HelpHost.set_policy(host, :deny)
+    :ok = HelpHost.decide(host, worker, :approve)
+    assert_help_error(Task.await(revoked), "permission_denied")
+
+    {server, endpoint, _host} = help_endpoint(policy: :approval, approval_timeout: 50)
+    :ok = MCPServer.set_request(server, "request-minga")
+
+    assert_help_error(
+      HTTPClient.tool(endpoint, "timed-out", "minga_help", @command_query),
+      "approval_timeout"
+    )
+  end
+
+  @tag timeout: 50_000
+  test "keeps the original HTTP call open past 30 seconds of pending approval" do
+    {server, endpoint, host} = help_endpoint(policy: :approval)
+    :ok = MCPServer.set_request(server, "request-minga")
+
+    lookup =
+      Task.async(fn ->
+        HTTPClient.tool(endpoint, "original-rpc", "minga_help", @command_query, 48_000)
+      end)
+
+    assert_receive {:help_pending, ^host, worker, "request-minga", @command_query, pending_since},
+                   2_000
+
+    hold = make_ref()
+    Process.send_after(self(), hold, 30_100)
+    assert_receive ^hold, 34_000
+    assert System.monotonic_time(:millisecond) - pending_since > 30_000
+
+    assert %{"id" => "ping-rpc", "result" => %{}} = HTTPClient.rpc(endpoint, "ping-rpc", "ping")
+    assert HelpHost.descriptor() in listed_tools(endpoint)
+    ref = lookup.ref
+    refute_received {^ref, _reply}
+
+    :ok = HelpHost.decide(host, worker, :approve)
+
+    assert help_payload(Task.await(lookup), "original-rpc") ==
+             HelpHost.answers()[@command_query["query"]]
+  end
+
+  defp help_endpoint(opts \\ []) do
+    binding = make_ref()
+
+    host_opts = Keyword.merge(opts, owner: self(), binding: binding)
+    host = start_supervised!({HelpHost, host_opts}, id: {:help, binding})
+
+    server =
+      start_supervised!(
+        {MCPServer,
+         workdir: "/proj",
+         session_pid: host,
+         help_binding: binding,
+         help_module: opts[:help_module] || HelpHost},
+        id: {:endpoint, binding}
+      )
+
+    {server, MCPServer.endpoint(server), host}
+  end
+
+  defp listed_tools(endpoint),
+    do: HTTPClient.rpc(endpoint, "list", "tools/list")["result"]["tools"]
+
+  defp call_tool(endpoint, id, name, args),
+    do: HTTPClient.tool(endpoint, id, name, args)["result"]
+
+  defp help_payload(response, id) do
+    assert %{
+             "jsonrpc" => "2.0",
+             "id" => ^id,
+             "result" => %{"content" => [%{"type" => "text", "text" => text}]} = result
+           } = response
+
+    refute Map.has_key?(result, "isError")
+    JSON.decode!(text)
+  end
+
+  defp assert_help_error(response, text) do
+    assert %{
+             "result" => %{"isError" => true, "content" => [%{"type" => "text", "text" => ^text}]}
+           } = response
   end
 end

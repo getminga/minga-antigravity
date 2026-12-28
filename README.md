@@ -6,6 +6,7 @@ An extension for [Minga](https://github.com/getminga/minga) that connects Google
 
 - [Google Antigravity CLI (`agy`)](https://antigravity.google/docs/cli/reference) installed and signed in (`agy`).
 - A version of Minga that includes `Minga.Extension.Providers`.
+- Installed Help requires a Minga host built from [getminga/minga#6415](https://github.com/getminga/minga/pull/6415) or later, which introduced the provider Help contract in `minga_sdk` 0.2.2.
 
 ## Installation
 
@@ -41,11 +42,13 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 - `:agent` (default `nil`): Optional custom agent name passed via `--agent`.
 - `:sandbox` (default `false`): Pass `--sandbox` to `agy acp`.
 - `:idle_timeout_ms` (default `600_000`): Milliseconds of inactivity before reaping the idle `agy acp` subprocess (`0` disables).
-- `:ide_mcp` (default `true`): Expose live Minga buffers, LSP diagnostics, and background jobs to `agy` via a localhost HTTP MCP server.
+- `:ide_mcp` (default `true`): Expose installed Help, live Minga buffers, LSP diagnostics, and background jobs to `agy` via a localhost HTTP MCP server.
 
 ## IDE MCP Tools
 
-When `:ide_mcp` is enabled and `agy` advertises `mcpCapabilities.http`, the provider starts a per-session localhost HTTP MCP server on `127.0.0.1` with a random bearer token and exposes 7 tools:
+When `:ide_mcp` is enabled and `agy` advertises `mcpCapabilities.http`, the provider starts a per-session localhost HTTP MCP server on `127.0.0.1` with a random bearer token. The endpoint works with Minga's standalone MCP server disabled.
+
+- `minga_help`: Look up supported operations, prerequisites, and examples from installed Minga Help. Minga applies the session's tool permissions and approval settings. Older hosts omit this tool and still expose the seven tools below.
 
 - `minga_list_buffers`: List open Minga buffers and their dirty/read-only state.
 - `minga_read_buffer`: Read live line-bounded content (including unsaved edits) from an open buffer.

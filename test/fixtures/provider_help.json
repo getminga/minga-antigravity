@@ -1,0 +1,41 @@
+{
+    "answers": {
+        "Minga.Config.command/3": {
+            "status": "entry",
+            "text": "Minga host, build 0.1.0. Current availability is unverified.\n\nMinga.Config.command/3\nSignature: Minga.Config.command(name, description, callback)\nContext: config. Origin: Minga.Config.\n\nExample\n```elixir\nuse Minga.Config\n\ncommand :count_nonblank, \"Count nonblank lines\", fn input ->\n  case Minga.API.content(input) do\n    {:ok, text} ->\n      count = text |> String.split(\"\\n\") |> Enum.count(&(String.trim(&1) != \"\"))\n      Minga.API.message(\"Nonblank lines: #{count}\")\n\n    {:error, :no_buffer} ->\n      Minga.API.message(\"No active buffer\")\n  end\nend\n```\n\nUsage\nDefines a named command in trusted `config.exs`.\n\nAdd `use Minga.Config` to import the macro.\nAfter loading your configuration, run the command from the command palette (`SPC :`).\nUse `bind/4` or `bind/5` to assign it to a key.\n\nPass a one-argument callback to read the buffer as it was when you invoked the command, including unsaved edits.\n`Minga.API.content(input)` returns `{:ok, text}` or `{:error, :no_buffer}`.\nA `do` block also works for commands that don't need a captured input.\n\nUse `Minga.API.message/1` to show text from a command. Config commands cannot publish selectable locations tied to the captured buffer revision yet.\n\nThe callback runs in a supervised task. Exceptions appear in `*Messages*`.\n\nTypes\n```elixir\n@spec command(Macro.t(), Macro.t(), Macro.t()) :: Macro.t()\n```"
+        },
+        "Minga.Config.register_command/3": {
+            "status": "not_found",
+            "text": "Minga host, build 0.1.0. Current availability is unverified.\n\nNo relevant supported operation in installed Help."
+        },
+        "Minga.Extension.Editor.command/3": {
+            "status": "entry",
+            "text": "Minga host, build 0.1.0. Current availability is unverified.\n\nMinga.Extension.Editor.command/3\nSignature: Minga.Extension.Editor.command(name, description, opts)\nContext: extension. Origin: Minga.Extension.Editor.\nRestart Minga to install or change extension code\n\nExample\n```elixir\ncommand :org_cycle_todo, \"Cycle TODO keyword\",\n  execute: {MingaOrg.Todo, :cycle},\n  requires_buffer: true\n```\n\nUsage\nDeclares an editor command this extension provides.\n\nIn your extension module, add `use Minga.Extension.Editor` to import the macro. The framework registers declared commands when the extension loads. Minga can start an already admitted lazy extension in the current session using the code admitted at startup.\n\nThe required `:execute` option takes a `{module, function}` pair. The function receives editor state and returns the updated state. Set `requires_buffer: true` to skip the command if no buffer is active. The default is `false`.\n\nTypes\n```elixir\n@spec command(Macro.t(), Macro.t(), Macro.t()) :: Macro.t()\n```"
+        },
+        "make a new command": {
+            "status": "matches",
+            "text": "Minga host, build 0.1.0. Current availability is unverified.\n\nSupported operations:\n- Minga.Config.command/3 (config): Defines a named command in trusted `config.exs`.\n- Minga.Extension.Editor.command/3 (extension): Declares an editor command this extension provides. Restart Minga to install or change extension code."
+        }
+    },
+    "descriptor": {
+        "description": "Find supported Minga operations and examples by task or exact ID. When Help reports an unsupported step, show the supported part and end the search.",
+        "inputSchema": {
+            "additionalProperties": false,
+            "properties": {
+                "query": {
+                    "maxLength": 1024,
+                    "type": "string"
+                }
+            },
+            "required": [
+                "query"
+            ],
+            "type": "object"
+        },
+        "name": "minga_help"
+    },
+    "unavailable": {
+        "status": "unavailable",
+        "text": "Minga host, build 0.1.0. Current availability is unverified.\n\nInstalled Help is unavailable."
+    }
+}

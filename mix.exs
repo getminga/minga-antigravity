@@ -37,7 +37,7 @@ defmodule MingaAntigravity.MixProject do
 
   defp deps do
     [
-      {:minga_sdk, "~> 0.2.1"},
+      {:minga_sdk, "~> 0.2.2"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.37", only: :dev, runtime: false}
     ]
