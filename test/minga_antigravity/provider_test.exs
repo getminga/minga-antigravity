@@ -3,6 +3,10 @@ defmodule MingaAntigravity.ProviderTest do
 
   alias MingaAgent.Event
   alias MingaAntigravity.Provider
+  alias MingaAntigravity.Test.HelpHost
+  alias MingaAntigravity.Test.HTTPClient
+
+  @command_query %{"query" => "Minga.Config.command/3"}
 
   defmodule FakeQuestionRequest do
     defstruct [:tool_call_id, :question, :reply_to]
@@ -12,6 +16,7 @@ defmodule MingaAntigravity.ProviderTest do
   import json, os, sys
 
   session_counter = 0
+  held_prompts = {}
   image_support = os.environ.get("MOCK_IMAGE_SUPPORT", "1") == "1"
   resume_support = os.environ.get("MOCK_RESUME_SUPPORT", "1") == "1"
   mcp_http_support = os.environ.get("MOCK_MCP_HTTP", "0") == "1"
@@ -129,13 +134,18 @@ defmodule MingaAntigravity.ProviderTest do
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
       elif method == "session/cancel":
           record_event({"method": method, "params": msg.get("params", {})})
+          cancelled = held_prompts.pop(msg["params"]["sessionId"], None)
+          if cancelled is not None:
+              print(json.dumps({"jsonrpc": "2.0", "id": cancelled, "result": {"stopReason": "cancelled"}}), flush=True)
       elif method == "session/resume":
+          record_event({"method": method, "params": msg.get("params", {})})
           sid = msg["params"]["sessionId"]
           if sid == "missing-sess":
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Session not found"}}), flush=True)
           else:
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
       elif method == "session/load":
+          record_event({"method": method, "params": msg.get("params", {})})
           sid = msg["params"]["sessionId"]
           if sid == "missing-sess":
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Session not found"}}), flush=True)
@@ -143,6 +153,9 @@ defmodule MingaAntigravity.ProviderTest do
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED_HISTORY"}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
       elif method == "session/fork":
+          record_event({"method": method, "params": msg.get("params", {})})
+          if os.environ.get("MOCK_HOLD_FORK") == "1":
+              continue
           session_counter += 1
           sid = f"fork-{session_counter}"
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
@@ -164,6 +177,9 @@ defmodule MingaAntigravity.ProviderTest do
           elif text == "NEW_SESSION_ECHO":
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": sid}}}}), flush=True)
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+          elif text == "HOLD_HELP":
+              held_prompts[sid] = mid
+              print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Awaiting Help"}}}}), flush=True)
           elif text == "ECHO_BLOCKS":
               summary = ",".join(b.get("type", "?") for b in blocks)
               print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{sid}:{summary}"}}}}), flush=True)
@@ -591,41 +607,21 @@ defmodule MingaAntigravity.ProviderTest do
 
     on_exit(fn -> File.rm_rf(acp_dir) end)
 
-    {:ok, pid} =
-      Provider.start_link(
-        subscriber: self(),
-        workdir: dir,
-        binary: wrapper,
-        idle_timeout_ms: 80,
-        mcp_backend: MingaAntigravity.MCPServerTest.FakeBackend
-      )
+    {pid, _host} = start_help_provider(dir, wrapper, idle_timeout_ms: 200)
 
     # Wait for session/new to be recorded
     records = wait_for_records(record_file, 1)
     [session_new] = records
     assert session_new["method"] == "session/new"
 
-    assert [
-             %{
-               "name" => "minga-ide",
-               "type" => "http",
-               "url" => url,
-               "headers" => [%{"name" => "Authorization", "value" => "Bearer " <> _token}]
-             }
-           ] = session_new["params"]["mcpServers"]
-
-    %URI{port: mcp_port} = URI.parse(url)
-    assert is_integer(mcp_port)
-
-    # Verify MCPServer is reachable
-    assert {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, mcp_port, [:binary, active: false])
-    :gen_tcp.close(sock)
+    endpoint = recorded_endpoint(session_new)
+    assert help_definitions(endpoint) == [HelpHost.descriptor()]
 
     # Idle timeout stops MCPServer
-    Process.sleep(160)
+    Process.sleep(300)
 
     assert {:error, :econnrefused} =
-             :gen_tcp.connect({127, 0, 0, 1}, mcp_port, [:binary, active: false])
+             :gen_tcp.connect({127, 0, 0, 1}, endpoint.port, [:binary, active: false])
 
     # Sending a prompt wakes up subprocess and starts a fresh MCPServer
     assert :ok =
@@ -635,7 +631,161 @@ defmodule MingaAntigravity.ProviderTest do
              })
 
     assert_receive {:agent_provider_event, "wake-1", %Event.AgentEnd{}}, 2_000
+
+    [_, %{"method" => "session/resume"} = resumed] = wait_for_records(record_file, 2)
+    restarted_endpoint = recorded_endpoint(resumed)
+    assert restarted_endpoint.token != endpoint.token
+    assert help_definitions(restarted_endpoint) == [HelpHost.descriptor()]
     GenServer.stop(pid)
+  end
+
+  test "discovers installed Help before the first prompt and keeps concurrent sessions separate" do
+    {dir1, records1, wrapper1} = recorded_mock_acp(%{"MOCK_MCP_HTTP" => "1"})
+    {dir2, records2, wrapper2} = recorded_mock_acp(%{"MOCK_MCP_HTTP" => "1"})
+    {provider1, host1} = start_help_provider(dir1, wrapper1)
+    {provider2, host2} = start_help_provider(dir2, wrapper2, help_policy: :empty_allowlist)
+
+    [session1] = wait_for_records(records1, 1)
+    [session2] = wait_for_records(records2, 1)
+    endpoint1 = recorded_endpoint(session1)
+    endpoint2 = recorded_endpoint(session2)
+    assert endpoint1.token != endpoint2.token
+    assert help_definitions(endpoint1) == [HelpHost.descriptor()]
+    assert help_definitions(endpoint2) == []
+
+    hold_help_turn(provider1, "request-one")
+    hold_help_turn(provider2, "request-two")
+
+    assert_help_answer(endpoint1, "same-rpc")
+    assert_receive {:help_lookup, ^host1, "request-one", @command_query}
+
+    assert %{
+             "id" => "same-rpc",
+             "result" => %{"isError" => true, "content" => [%{"text" => "tool_not_permitted"}]}
+           } = HTTPClient.tool(endpoint2, "same-rpc", "minga_help", @command_query)
+
+    assert_receive {:help_lookup, ^host2, "request-two", @command_query}
+
+    assert :ok = Provider.abort(provider1, "request-one")
+    assert {:ok, "fork-2"} = Provider.fork_session(provider1)
+    [_, _, fork] = wait_for_records(records1, 3)
+    assert fork["method"] == "session/fork"
+    forked_endpoint = recorded_endpoint(fork)
+    assert forked_endpoint.token != endpoint1.token
+    assert help_definitions(forked_endpoint) == [HelpHost.descriptor()]
+    hold_help_turn(provider1, "forked-request")
+    assert_help_answer(forked_endpoint, "after-fork")
+    assert_receive {:help_lookup, ^host1, "forked-request", @command_query}
+
+    GenServer.stop(provider1)
+    GenServer.stop(provider2)
+  end
+
+  test "retires the candidate endpoint when the subprocess goes idle during a fork" do
+    {dir, records, wrapper} =
+      recorded_mock_acp(%{"MOCK_MCP_HTTP" => "1", "MOCK_HOLD_FORK" => "1"})
+
+    {provider, _host} = start_help_provider(dir, wrapper)
+
+    assert :ok =
+             Provider.send_prompt(provider, %{
+               request_id: "first-turn",
+               messages: [%{role: :user, content: "NEW_SESSION_ECHO"}]
+             })
+
+    assert_receive {:agent_provider_event, "first-turn", %Event.AgentEnd{}}, 2_000
+
+    fork = Task.async(fn -> Provider.fork_session(provider) end)
+    [_, %{"method" => "session/fork"} = pending_fork] = wait_for_records(records, 2)
+    endpoint = recorded_endpoint(pending_fork)
+    assert help_definitions(endpoint) == [HelpHost.descriptor()]
+
+    assert {:ok, socket} =
+             :gen_tcp.connect({127, 0, 0, 1}, endpoint.port, [:binary, active: false])
+
+    send(provider, :idle_timeout)
+    assert {:error, :session_replaced} = Task.await(fork, 2_000)
+    assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
+    :gen_tcp.close(socket)
+
+    GenServer.stop(provider)
+  end
+
+  test "offers Help in resume, load, and fallback using a fresh connection for each attempt" do
+    scenarios = [
+      {"existing-session", "1", ["session/resume"]},
+      {"existing-session", "0", ["session/load"]},
+      {"missing-sess", "1", ["session/resume", "session/load", "session/new"]}
+    ]
+
+    for {saved, resume_support, expected_methods} <- scenarios do
+      {dir, records, wrapper} =
+        recorded_mock_acp(%{"MOCK_MCP_HTTP" => "1", "MOCK_RESUME_SUPPORT" => resume_support})
+
+      {provider, host} = start_help_provider(dir, wrapper, resume_session_id: saved)
+
+      attempts = wait_for_records(records, length(expected_methods))
+      assert Enum.map(attempts, & &1["method"]) == expected_methods
+      endpoints = Enum.map(attempts, &recorded_endpoint/1)
+      tokens = Enum.map(endpoints, & &1.token)
+      assert length(Enum.uniq(tokens)) == length(expected_methods)
+      endpoint = List.last(endpoints)
+      assert help_definitions(endpoint) == [HelpHost.descriptor()]
+
+      hold_help_turn(provider, "resumed-request")
+      assert_help_answer(endpoint, "after-restore")
+      assert_receive {:help_lookup, ^host, "resumed-request", @command_query}
+      GenServer.stop(provider)
+    end
+  end
+
+  test "settles pending Help on abort, session replacement, and provider shutdown" do
+    {dir, records, wrapper} = recorded_mock_acp(%{"MOCK_MCP_HTTP" => "1"})
+    {provider, host} = start_help_provider(dir, wrapper, help_policy: :approval)
+    [session] = wait_for_records(records, 1)
+    endpoint = recorded_endpoint(session)
+
+    hold_help_turn(provider, "aborted-request")
+    {aborted, old_worker, old_monitor} = pending_help(endpoint, host, "aborted-request")
+    assert {:ok, %{is_streaming: true}} = Provider.get_state(provider)
+    assert :ok = Provider.abort(provider, "aborted-request")
+
+    hold_help_turn(provider, "replacement-request")
+    {current, current_worker, _monitor} = pending_help(endpoint, host, "replacement-request")
+    assert_receive {:DOWN, ^old_monitor, :process, ^old_worker, _reason}
+    assert :ok = HelpHost.decide(host, old_worker, :approve)
+    assert_retired_help(Task.await(aborted))
+
+    assert :ok = HelpHost.decide(host, current_worker, :approve)
+
+    assert %{"id" => "reused-rpc", "result" => %{"content" => [%{"text" => text}]}} =
+             Task.await(current)
+
+    assert JSON.decode!(text) == HelpHost.answers()[@command_query["query"]]
+
+    {replaced, replaced_worker, replaced_monitor} =
+      pending_help(endpoint, host, "replacement-request")
+
+    assert :ok = Provider.new_session(provider)
+    assert_receive {:DOWN, ^replaced_monitor, :process, ^replaced_worker, _reason}
+    assert :ok = HelpHost.decide(host, replaced_worker, :approve)
+    assert_retired_help(Task.await(replaced))
+
+    [_, _, _, new_session] = wait_for_records(records, 4)
+    assert new_session["method"] == "session/new"
+    new_endpoint = recorded_endpoint(new_session)
+    assert new_endpoint.token != endpoint.token
+    assert help_definitions(new_endpoint) == [HelpHost.descriptor()]
+
+    hold_help_turn(provider, "new-session-request")
+
+    {stopped, stopped_worker, stopped_monitor} =
+      pending_help(new_endpoint, host, "new-session-request")
+
+    GenServer.stop(provider)
+    assert_receive {:DOWN, ^stopped_monitor, :process, ^stopped_worker, _reason}, 2_000
+    assert :ok = HelpHost.decide(host, stopped_worker, :approve)
+    assert_retired_help(Task.await(stopped))
   end
 
   test "omits mcpServers when mcpCapabilities.http is false or ide_mcp is false" do
@@ -655,7 +805,7 @@ defmodule MingaAntigravity.ProviderTest do
 
     on_exit(fn -> File.rm_rf(acp_dir1) end)
 
-    {:ok, p1} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper1)
+    {p1, _host1} = start_help_provider(dir, wrapper1)
     [r1] = wait_for_records(record_no_cap, 1)
     assert r1["params"]["mcpServers"] == []
     GenServer.stop(p1)
@@ -667,12 +817,91 @@ defmodule MingaAntigravity.ProviderTest do
 
     on_exit(fn -> File.rm_rf(acp_dir2) end)
 
-    {:ok, p2} =
-      Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper2, ide_mcp: false)
+    {p2, _host2} = start_help_provider(dir, wrapper2, ide_mcp: false)
 
     [r2] = wait_for_records(record_disabled, 1)
     assert r2["params"]["mcpServers"] == []
     GenServer.stop(p2)
+  end
+
+  defp start_help_provider(dir, wrapper, opts \\ []) do
+    {policy, opts} = Keyword.pop(opts, :help_policy)
+    binding = make_ref()
+
+    host =
+      start_supervised!({HelpHost, owner: self(), binding: binding, policy: policy}, id: binding)
+
+    {:ok, provider} =
+      Provider.start_link(
+        [
+          subscriber: host,
+          workdir: dir,
+          binary: wrapper,
+          help_binding: binding,
+          help_module: HelpHost,
+          idle_timeout_ms: 0
+        ]
+        |> Keyword.merge(opts)
+      )
+
+    {provider, host}
+  end
+
+  defp recorded_endpoint(record) do
+    assert [
+             %{
+               "name" => "minga-ide",
+               "type" => "http",
+               "url" => url,
+               "headers" => [%{"name" => "Authorization", "value" => "Bearer " <> token}]
+             } = server
+           ] = record["params"]["mcpServers"]
+
+    assert Map.keys(server) |> Enum.sort() == ["headers", "name", "type", "url"]
+    assert %URI{host: "127.0.0.1", path: "/mcp", port: port} = URI.parse(url)
+    %{port: port, token: token}
+  end
+
+  defp help_definitions(endpoint) do
+    %{"result" => %{"tools" => tools}} = HTTPClient.rpc(endpoint, "discover", "tools/list")
+    Enum.filter(tools, &(&1["name"] == "minga_help"))
+  end
+
+  defp hold_help_turn(provider, request_id) do
+    assert :ok =
+             Provider.send_prompt(provider, %{
+               request_id: request_id,
+               messages: [%{role: :user, content: "HOLD_HELP"}]
+             })
+
+    assert_receive {:agent_provider_event, ^request_id, %Event.TextDelta{delta: "Awaiting Help"}},
+                   2_000
+  end
+
+  defp pending_help(endpoint, host, request_id) do
+    task =
+      Task.async(fn -> HTTPClient.tool(endpoint, "reused-rpc", "minga_help", @command_query) end)
+
+    assert_receive {:help_pending, ^host, worker, ^request_id, @command_query, _since}, 2_000
+    {task, worker, Process.monitor(worker)}
+  end
+
+  defp assert_help_answer(endpoint, id) do
+    assert %{"id" => ^id, "result" => %{"content" => [%{"text" => text}]}} =
+             HTTPClient.tool(endpoint, id, "minga_help", @command_query)
+
+    assert JSON.decode!(text) == HelpHost.answers()[@command_query["query"]]
+  end
+
+  defp assert_retired_help({:error, reason}) when reason in [:closed, :econnreset], do: :ok
+
+  defp assert_retired_help(response) do
+    assert %{
+             "id" => "reused-rpc",
+             "result" => %{"isError" => true, "content" => [%{"text" => reason}]}
+           } = response
+
+    assert reason in ["stale_invocation", "session_unavailable"]
   end
 
   test "a model id with a level, as saved before levels were listed, starts on that model and level" do
@@ -980,7 +1209,7 @@ defmodule MingaAntigravity.ProviderTest do
         subscriber: self(),
         workdir: dir,
         binary: wrapper,
-        question_request_module: nil
+        question_request_module: Module.concat(Event, MissingQuestionRequest)
       )
 
     log =

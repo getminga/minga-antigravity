@@ -1,5 +1,5 @@
 defmodule MingaAntigravity.ProviderDefaultQuestionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias MingaAgent.Event
   alias MingaAntigravity.Provider
@@ -55,50 +55,7 @@ defmodule MingaAntigravity.ProviderDefaultQuestionTest do
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
   """
 
-  test "default initialization omits elicitation when host lacks MingaAgent.Event.QuestionRequest" do
-    question_mod = Module.concat(MingaAgent.Event, QuestionRequest)
-    refute Code.ensure_loaded?(question_mod)
-
-    {dir, record_file, wrapper} = setup_mock_acp()
-
-    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
-
-    assert :ok =
-             Provider.send_prompt(pid, %{
-               request_id: "req-default-off",
-               messages: [%{role: :user, content: "ELICIT_QUESTION"}]
-             })
-
-    assert_receive {:agent_provider_event, "req-default-off", %Event.AgentEnd{}}, 2_000
-
-    records = wait_for_records(record_file, 2)
-    init = Enum.find(records, &(&1["method"] == "initialize"))
-    assert init["params"]["clientCapabilities"] == %{}
-
-    el_resp = Enum.find(records, &(&1["method"] == "elicitation_response"))
-    assert el_resp["response"]["error"]["code"] == -32_601
-
-    GenServer.stop(pid)
-  end
-
-  test "default initialization enables form elicitation and emits MingaAgent.Event.QuestionRequest when host loads it" do
-    question_mod = Module.concat(MingaAgent.Event, QuestionRequest)
-    refute Code.ensure_loaded?(question_mod)
-
-    Code.compile_quoted(
-      quote do
-        defmodule unquote(question_mod) do
-          @enforce_keys [:tool_call_id, :question, :reply_to]
-          defstruct [:tool_call_id, :question, :reply_to]
-        end
-      end
-    )
-
-    on_exit(fn ->
-      :code.purge(question_mod)
-      :code.delete(question_mod)
-    end)
-
+  test "default initialization enables form elicitation and emits the SDK QuestionRequest" do
     {dir, record_file, wrapper} = setup_mock_acp()
 
     {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
@@ -110,8 +67,7 @@ defmodule MingaAntigravity.ProviderDefaultQuestionTest do
              })
 
     assert_receive {:agent_provider_event, "req-default",
-                    %{
-                      __struct__: ^question_mod,
+                    %Event.QuestionRequest{
                       tool_call_id: call_id,
                       question: %{"questions" => [%{"header" => "Target"}]},
                       reply_to: reply_to
