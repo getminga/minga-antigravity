@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+Requires `minga_sdk` 0.2.2. Installed Help requires a Minga build that includes [getminga/minga#6415](https://github.com/getminga/minga/pull/6415).
+
+- Antigravity can look up supported Minga operations and complete examples from the installed editor on its first turn. The existing IDE connection provides `minga_help` when IDE tools and HTTP are available, and Minga applies the session's permissions and approvals. Older Minga builds still supply the existing IDE tools.
+- The provider declares support for image attachments so Minga can enable image input when Antigravity is selected.
+
 ## 0.4.1
 
 Requires `minga_sdk` 0.2.1.
