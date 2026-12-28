@@ -368,8 +368,8 @@ defmodule MingaAntigravity.MCPServer do
   defp help_definitions(nil), do: []
 
   defp help_definitions({module, session, binding}) do
-    with {:ok, descriptors} when is_list(descriptors) <- module.list_for_session(session, binding),
-         [help] <- Enum.filter(descriptors, &match?(%{"name" => @help_name}, &1)) do
+    with {:ok, tools} when is_list(tools) <- module.list_for_session(session, binding),
+         [help] <- Enum.filter(tools, &match?(%{"name" => @help_name}, &1)) do
       [help]
     else
       _unavailable_or_duplicate -> []
