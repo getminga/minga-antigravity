@@ -306,14 +306,11 @@ defmodule MingaAntigravity.Provider do
   end
 
   def handle_call({:abort, request_id}, _from, %{active_request_id: request_id} = state) do
-    set_help_request(state, nil)
-
     state =
       state
       |> begin_prompt_cancellation()
       |> cancel_prompt_inputs()
       |> clear_active_prompt()
-      |> schedule_idle_timer()
 
     {:reply, :ok, state}
   end
@@ -469,7 +466,7 @@ defmodule MingaAntigravity.Provider do
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state)
       when state.cancelling_prompt != nil or state.retiring_endpoint != nil or
-             state.blocked_reason != nil do
+             state.rebind_session_id != nil or state.blocked_reason != nil do
     case state.cancelling_prompt do
       {_id, timer} when is_reference(timer) -> Process.cancel_timer(timer)
       _other -> :ok
@@ -486,9 +483,15 @@ defmodule MingaAntigravity.Provider do
 
           block_session(state, :request_admission_refused, reason)
 
-        true ->
+        state.retiring_endpoint != nil ->
           reason =
             "Antigravity exited with status #{status} before its previous IDE tool endpoint finished draining. No new prompt was sent."
+
+          block_session(state, :request_admission_refused, reason)
+
+        true ->
+          reason =
+            "Antigravity exited with status #{status} before reconnecting its IDE tools. No new prompt was sent."
 
           block_session(state, :request_admission_refused, reason)
       end
@@ -679,7 +682,7 @@ defmodule MingaAntigravity.Provider do
         {:noreply, quarantine_endpoint_loss(state)}
 
       state.active_request_id == nil and state.cancelling_prompt == nil and
-        state.setup_timer == nil and state.rebind_session_id == nil and
+        state.setup_timer == nil and state.retiring_endpoint == nil and
         state.blocked_reason == nil and is_port(state.port) ->
         {:noreply, retire_subprocess(state)}
 
@@ -869,6 +872,11 @@ defmodule MingaAntigravity.Provider do
   end
 
   @spec start_or_resume_session(state()) :: state()
+  defp start_or_resume_session(%{rebind_session_id: sid} = state) when is_binary(sid) do
+    # Idle reaping closes the CLI, not the requirement to reattach this exact session.
+    rebind_session(state, sid)
+  end
+
   defp start_or_resume_session(state) do
     state = ensure_mcp_server_started(state)
     mcp_servers = mcp_servers_for_session(state)
@@ -1899,9 +1907,9 @@ defmodule MingaAntigravity.Provider do
         [_endpoint] = endpoints ->
           params = Protocol.session_resume_params(sid, state.workdir, endpoints)
 
-          %{state | replaying?: method == "session/load"}
-          |> begin_session_setup()
-          |> send_rpc(method, params, {:session_rebind, sid})
+          state = if state.setup_timer == nil, do: begin_session_setup(state), else: state
+          state = %{state | replaying?: method == "session/load"}
+          send_rpc(state, method, params, {:session_rebind, sid})
 
         [] ->
           block_session(
@@ -1953,9 +1961,10 @@ defmodule MingaAntigravity.Provider do
 
   @spec retire_subprocess(state()) :: state()
   defp retire_subprocess(state) do
+    state = retire_mcp_server(state, :preserve_jobs)
     if is_port(state.port), do: close_port_safely(state.port)
     ensure_os_pid_exited(state.os_pid)
-    state = state |> retire_mcp_server() |> retire_pending_session_rpcs()
+    state = retire_pending_session_rpcs(state)
 
     %{
       state
@@ -1994,13 +2003,19 @@ defmodule MingaAntigravity.Provider do
 
   defp ensure_mcp_server_started(state), do: state
 
-  @spec retire_mcp_server(state()) :: state()
-  defp retire_mcp_server(%{mcp_server: {pid, _gate}} = state) do
-    MCPServer.retire(pid)
+  @spec retire_mcp_server(state(), :cancel_jobs | :preserve_jobs) :: state()
+  defp retire_mcp_server(state, jobs \\ :cancel_jobs)
+
+  defp retire_mcp_server(%{mcp_server: {pid, gate}} = state, jobs) do
+    case jobs do
+      :preserve_jobs -> MCPServer.revoke(pid, gate)
+      :cancel_jobs -> MCPServer.retire(pid)
+    end
+
     update_help_wait(%{state | mcp_server: nil}, false)
   end
 
-  defp retire_mcp_server(state), do: state
+  defp retire_mcp_server(state, _jobs), do: state
 
   defp revoke_prompt_endpoint(%{mcp_server: {pid, gate}} = state) do
     MCPServer.revoke(pid, gate)
@@ -2126,7 +2141,7 @@ defmodule MingaAntigravity.Provider do
            active_request_id: nil,
            cancelling_prompt: nil,
            setup_timer: nil,
-           rebind_session_id: nil,
+           retiring_endpoint: nil,
            blocked_reason: nil,
            queued_prompt: nil
          } = state
@@ -2330,11 +2345,12 @@ defmodule MingaAntigravity.Provider do
 
   @spec host_error_event(state(), prompt_error_event()) :: prompt_error_event()
   defp host_error_event(%{typed_timeout_events?: false}, %Event.Error{kind: :timeout} = event) do
+    # Older hosts discard :provider_error details and rewrite "timed out" into a network retry hint.
     %{
       event
-      | kind: :provider_error,
+      | kind: :unknown,
         message:
-          "The Antigravity response timed out. Review any unfinished tool calls before sending a follow-up."
+          "Antigravity did not finish its response before the deadline. Review any unfinished tool calls before sending a follow-up."
     }
   end
 

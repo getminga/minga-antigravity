@@ -45,7 +45,9 @@ defmodule MingaAntigravity.ProviderTest do
   held_prompts = {}
   cancel_mode = os.environ.get("MOCK_CANCEL_MODE")
   cancel_gate = os.environ.get("MOCK_CANCEL_GATE")
+  cancel_probe = os.environ.get("MOCK_CANCEL_PROBE") == "1"
   rebind_gate = os.environ.get("MOCK_REBIND_GATE")
+  exit_on_rebind = os.environ.get("MOCK_EXIT_ON_REBIND") == "1"
   prompt_gate = os.environ.get("MOCK_PROMPT_GATE")
   stall_setup = os.environ.get("MOCK_STALL_SETUP")
   load_support = os.environ.get("MOCK_LOAD_SUPPORT", "1") == "1"
@@ -146,6 +148,8 @@ defmodule MingaAntigravity.ProviderTest do
   def finish_rebind(mid, sid):
       if rebind_gate:
           wait_for_gate(rebind_gate)
+      if exit_on_rebind:
+          sys.exit(2)
       reply(mid, session_payload(sid))
       if rebind_gate:
           print(json.dumps({"jsonrpc": "2.0", "id": "after-rebind", "method": "custom/probe", "params": {}}), flush=True)
@@ -212,6 +216,8 @@ defmodule MingaAntigravity.ProviderTest do
                   reply(cancelled, {"status": "not_terminal"})
                   text_delta(sid, "LATE TEXT AFTER MALFORMED REPLY")
                   reply(cancelled, {"stopReason": "cancelled", "usage": {"outputTokens": 1000}})
+                  if cancel_probe:
+                      print(json.dumps({"jsonrpc": "2.0", "id": "after-cancel", "method": "custom/probe", "params": {}}), flush=True)
               elif cancel_mode != "ignore":
                   reply(cancelled, {"stopReason": "cancelled"})
       elif method == "session/resume":
@@ -400,7 +406,7 @@ defmodule MingaAntigravity.ProviderTest do
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 5, "cachedReadTokens": 2, "cachedWriteTokens": 0}}}), flush=True)
       elif mid == "retired-permission":
           record_event({"method": "permission_response", "response": msg})
-      elif mid in ("after-rebind", "after-prompt"):
+      elif mid in ("after-cancel", "after-rebind", "after-prompt"):
           record_event({"method": "late_reply_processed", "response": msg})
   """
 
@@ -559,6 +565,31 @@ defmodule MingaAntigravity.ProviderTest do
     assert prompt_records(records) == [{"sess-1", "RPC_TIMEOUT"}, {"sess-1", "NEW_SESSION_ECHO"}]
     refute_received {:agent_provider_event, "rpc-timeout", _event}
 
+    GenServer.stop(pid)
+  end
+
+  test "older hosts receive a non-replayable error that preserves the timeout guidance" do
+    {dir, _records, wrapper} = recorded_mock_acp()
+    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
+    :sys.replace_state(pid, fn state -> %{state | typed_timeout_events?: false} end)
+
+    assert :ok = send_test_prompt(pid, "legacy-timeout", "RPC_TIMEOUT")
+    assert_timeout_progress("legacy-timeout")
+
+    assert_receive {:agent_provider_event, "legacy-timeout",
+                    %Event.ToolEnd{tool_call_id: "effect", outcome: :error}},
+                   2_000
+
+    # The legacy :unknown formatter preserves this wording. "Timed out" is rewritten as
+    # a network error that tells the user to try again; :provider_error drops the text.
+    assert_receive {:agent_provider_event, "legacy-timeout",
+                    %Event.Error{kind: :unknown, recovery: nil, message: message}},
+                   2_000
+
+    assert message ==
+             "Antigravity did not finish its response before the deadline. Review any unfinished tool calls before sending a follow-up."
+
+    assert_receive {:agent_provider_event, "legacy-timeout", %Event.AgentEnd{}}, 2_000
     GenServer.stop(pid)
   end
 
@@ -1067,6 +1098,73 @@ defmodule MingaAntigravity.ProviderTest do
     GenServer.stop(pid)
   end
 
+  test "a CLI exit during replacement resume or load refuses work without exiting the provider" do
+    for {resume_support, method} <- [{"1", "session/resume"}, {"0", "session/load"}] do
+      gate =
+        Path.join(
+          System.tmp_dir!(),
+          "antigravity-rebind-exit-#{System.unique_integer([:positive])}"
+        )
+
+      on_exit(fn -> File.rm(gate) end)
+
+      {dir, records, wrapper} =
+        recorded_mock_acp(%{
+          "MOCK_MCP_HTTP" => "1",
+          "MOCK_RESUME_SUPPORT" => resume_support,
+          "MOCK_RECORD_INIT" => "1",
+          "MOCK_RECORD_PROMPTS" => "1",
+          "MOCK_EXIT_ON_REBIND" => "1",
+          "MOCK_REBIND_GATE" => gate
+        })
+
+      {:ok, pid} =
+        Provider.start_link(
+          subscriber: self(),
+          workdir: dir,
+          binary: wrapper,
+          mcp_backend: JobBackend,
+          prompt_timeout_ms: 150
+        )
+
+      [_, session] = wait_for_records(records, 2)
+      old = recorded_endpoint(session)
+      hold_help_turn(pid, "timeout")
+      assert_timeout_ended("timeout", "Antigravity stopped responding during the prompt.")
+      assert :ok = send_test_prompt(pid, "queued", "NEW_SESSION_ECHO")
+
+      assert [_, _, _, _, %{"method" => ^method} = rebind] = wait_for_records(records, 5)
+      replacement = recorded_endpoint(rebind)
+      assert replacement.token != old.token
+
+      assert %{"result" => %{"content" => [%{"text" => "[]"}]}} =
+               HTTPClient.tool(replacement, "list", "minga_list_jobs", %{})
+
+      assert_receive {:listing_jobs, endpoint}, 2_000
+      monitor = Process.monitor(endpoint)
+      File.touch!(gate)
+
+      assert_refused("queued", "exited with status 2 before reconnecting its IDE tools")
+      assert_receive {:DOWN, ^monitor, :process, ^endpoint, :normal}, 2_000
+
+      assert :ok = send_test_prompt(pid, "still-fenced", "NEW_SESSION_ECHO")
+      assert_refused("still-fenced", "exited with status 2 before reconnecting its IDE tools")
+      assert {:error, reason} = Provider.new_session(pid)
+      assert reason =~ "before reconnecting"
+      assert {:ok, %{is_streaming: false}} = Provider.get_state(pid)
+
+      assert Enum.map(read_records(records), & &1["method"]) == [
+               "initialize",
+               "session/new",
+               "session/prompt",
+               "session/cancel",
+               method
+             ]
+
+      GenServer.stop(pid)
+    end
+  end
+
   test "losing a replacement endpoint fences its late resume or load success" do
     for {resume_support, method} <- [{"1", "session/resume"}, {"0", "session/load"}] do
       gate =
@@ -1159,11 +1257,19 @@ defmodule MingaAntigravity.ProviderTest do
           workdir: dir,
           binary: wrapper,
           prompt_timeout_ms: 150,
-          setup_timeout_ms: 300
+          setup_timeout_ms: 300,
+          idle_timeout_ms: if(failure == :unsupported, do: 200, else: 0)
         )
 
+      port = :sys.get_state(pid).port
+      port_monitor = :erlang.monitor(:port, port)
       hold_help_turn(pid, "timeout")
       assert_timeout_ended("timeout", "Antigravity stopped responding during the prompt.")
+
+      if failure == :unsupported do
+        assert_receive {:DOWN, ^port_monitor, :port, ^port, _reason}, 2_000
+      end
+
       assert :ok = send_test_prompt(pid, "follow-up", "NEW_SESSION_ECHO")
 
       expected =
@@ -1177,6 +1283,127 @@ defmodule MingaAntigravity.ProviderTest do
 
       GenServer.stop(pid)
     end
+  end
+
+  test "acknowledged Stop reaps the idle CLI and requires fresh IDE credentials on wake" do
+    gate =
+      Path.join(System.tmp_dir!(), "antigravity-stop-gate-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm(gate) end)
+
+    {dir, records, wrapper} =
+      recorded_mock_acp(%{
+        "MOCK_MCP_HTTP" => "1",
+        "MOCK_CANCEL_MODE" => "delayed",
+        "MOCK_CANCEL_GATE" => gate,
+        "MOCK_CANCEL_PROBE" => "1",
+        "MOCK_RECORD_PROMPTS" => "1"
+      })
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        mcp_backend: JobBackend,
+        prompt_timeout_ms: 0,
+        idle_timeout_ms: 400
+      )
+
+    port = :sys.get_state(pid).port
+    port_monitor = :erlang.monitor(:port, port)
+    [session] = wait_for_records(records, 1)
+    old = recorded_endpoint(session)
+    assert :ok = send_test_prompt(pid, "earlier", "Run")
+
+    assert_receive {:agent_provider_event, "earlier",
+                    %Event.ToolApproval{tool_call_id: id, reply_to: reply_to}},
+                   2_000
+
+    assert %{"result" => %{"content" => [%{"text" => _text}]}} =
+             HTTPClient.tool(old, "named", "minga_start_job", %{
+               "command" => "earlier",
+               "name" => "preview"
+             })
+
+    assert_receive {:named_job, "preview"}
+    send(reply_to, {:tool_approval_response, id, :approve})
+    assert_receive {:agent_provider_event, "earlier", %Event.AgentEnd{}}, 2_000
+
+    hold_help_turn(pid, "stop")
+    assert_receive {:agent_provider_event, "stop", %Event.AgentStart{}}
+    {:ok, delayed} = :gen_tcp.connect({127, 0, 0, 1}, old.port, [:binary, active: false])
+
+    job =
+      Task.async(fn ->
+        HTTPClient.tool(old, "job", "minga_start_job", %{"command" => "in-flight"})
+      end)
+
+    assert_receive {:waiting_for_job, owner}, 2_000
+    endpoint_monitor = Process.monitor(owner)
+    assert :ok = Provider.abort(pid, "stop")
+    File.touch!(gate)
+
+    # The terminal acknowledgement does not let idle cleanup bypass the IDE tool drain.
+    assert List.last(wait_for_records(records, 6))["method"] == "late_reply_processed"
+    refute_receive {:DOWN, ^port_monitor, :port, ^port, _reason}, 450
+    send(owner, :finish_job)
+    _job_response = Task.await(job)
+
+    assert_receive {:DOWN, ^endpoint_monitor, :process, ^owner, :normal}, 2_000
+    assert_receive {:DOWN, ^port_monitor, :port, ^port, _reason}, 2_000
+    refute_received {:job_cancelled, _job_id}
+    refute_received {:agent_provider_event, "stop", _event}
+
+    assert prompt_records(records) == [{"sess-1", "Run"}, {"sess-1", "HOLD_HELP"}]
+    refute Enum.any?(read_records(records), &(&1["method"] in ["session/resume", "session/load"]))
+
+    assert :ok = send_test_prompt(pid, "follow-up", "Run")
+
+    assert_receive {:agent_provider_event, "follow-up",
+                    %Event.ToolApproval{tool_call_id: new_id, reply_to: new_offer}},
+                   2_000
+
+    assert [rebind] = Enum.filter(read_records(records), &(&1["method"] == "session/resume"))
+    assert rebind["params"]["sessionId"] == "sess-1"
+    fresh = recorded_endpoint(rebind)
+    assert fresh.token != old.token
+    assert_delayed_call_refused(delayed, old, "minga_cancel_job", %{"job_id" => "earlier-job"})
+
+    assert {401, _headers, "Unauthorized"} =
+             HTTPClient.tool(%{fresh | token: old.token}, "stale", "minga_cancel_job", %{
+               "job_id" => "earlier-job"
+             })
+
+    assert %{"result" => %{"content" => [%{"text" => _text}]}} =
+             HTTPClient.tool(fresh, "fresh", "minga_start_job", %{
+               "command" => "follow-up",
+               "name" => "fresh-preview"
+             })
+
+    assert_receive {:named_job, "fresh-preview"}
+
+    assert %{"result" => %{"content" => [%{"text" => "[]"}]}} =
+             HTTPClient.tool(fresh, "list", "minga_list_jobs", %{})
+
+    assert_receive {:listing_jobs, fresh_owner}
+    fresh_monitor = Process.monitor(fresh_owner)
+    restarted_port = :sys.get_state(pid).port
+    restarted_monitor = :erlang.monitor(:port, restarted_port)
+
+    send(new_offer, {:tool_approval_response, new_id, :approve})
+    assert_receive {:agent_provider_event, "follow-up", %Event.AgentEnd{}}, 2_000
+    assert_receive {:DOWN, ^fresh_monitor, :process, ^fresh_owner, :normal}, 2_000
+    assert_receive {:DOWN, ^restarted_monitor, :port, ^restarted_port, _reason}, 2_000
+    refute_received {:job_cancelled, _job_id}
+
+    assert prompt_records(records) == [
+             {"sess-1", "Run"},
+             {"sess-1", "HOLD_HELP"},
+             {"sess-1", "Run"}
+           ]
+
+    GenServer.stop(pid)
   end
 
   test "pauses for tool approval, rearms after approval, and does not report timeout after Stop" do
