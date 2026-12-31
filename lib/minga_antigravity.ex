@@ -44,6 +44,12 @@ defmodule MingaAntigravity do
       "Milliseconds of inactivity before reaping the idle agy acp subprocess (0 disables)"
   )
 
+  option(:prompt_timeout_ms, :non_neg_integer,
+    default: 120_000,
+    description:
+      "Milliseconds without ACP prompt progress before reporting a response timeout (0 disables)"
+  )
+
   option(:ide_mcp, :boolean,
     default: true,
     description:

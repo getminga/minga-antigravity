@@ -9,6 +9,7 @@ defmodule MingaAntigravity.MCPServer do
 
   alias MingaAgent.Provider.Help
   alias MingaAntigravity.IDEBackend
+  alias MingaAntigravity.Protocol
 
   @help_name "minga_help"
   @max_body_bytes 262_144
@@ -28,10 +29,15 @@ defmodule MingaAntigravity.MCPServer do
            listen_socket: :gen_tcp.socket(),
            port: :inet.port_number(),
            token: String.t(),
+           revocation: reference(),
+           drain_owner: pid() | nil,
+           prompt_scoped?: boolean(),
+           cleanup_jobs_on_exit?: boolean(),
            backend: module(),
            ctx: IDEBackend.context(),
            help: help_context() | nil,
            request_id: String.t() | nil,
+           prompt: {pid(), Protocol.rpc_id()} | nil,
            help_calls: %{pid() => {reference(), GenServer.from()}},
            tracked_jobs: MapSet.t(String.t()),
            acceptor_pid: pid()
@@ -49,9 +55,19 @@ defmodule MingaAntigravity.MCPServer do
     GenServer.call(server, :endpoint)
   end
 
-  @doc "Binds Help calls to the dispatched Minga request, retiring calls from the previous turn."
-  @spec set_request(GenServer.server(), String.t() | nil) :: :ok
-  def set_request(server, request_id), do: GenServer.cast(server, {:set_request, request_id})
+  @doc "Binds Help calls to the current request and reports pending Help to its prompt owner."
+  @spec set_request(GenServer.server(), String.t() | nil, Protocol.rpc_id() | nil) :: :ok
+  def set_request(server, request_id, prompt_rpc_id \\ nil) do
+    prompt = if prompt_rpc_id != nil, do: {self(), prompt_rpc_id}
+    GenServer.cast(server, {:set_request, request_id, prompt})
+  end
+
+  @doc "Revokes access immediately and reports when the endpoint drains without cancelling jobs."
+  @spec revoke(GenServer.server(), reference()) :: :ok
+  def revoke(server, revocation) do
+    :atomics.put(revocation, 1, 1)
+    GenServer.cast(server, {:revoke, self()})
+  end
 
   @doc "Retires the endpoint and cancels its outstanding Help calls and jobs."
   @spec retire(GenServer.server()) :: :ok
@@ -64,6 +80,7 @@ defmodule MingaAntigravity.MCPServer do
     workdir = Keyword.get(opts, :workdir) || File.cwd!()
     session_pid = Keyword.get(opts, :session_pid)
     backend = Keyword.get(opts, :backend, IDEBackend)
+    prompt_scoped? = Keyword.get(opts, :prompt_scoped?, false)
     help = help_context(Keyword.get(opts, :help_module, Help), session_pid, opts[:help_binding])
     token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
 
@@ -86,10 +103,15 @@ defmodule MingaAntigravity.MCPServer do
            listen_socket: listen_socket,
            port: port,
            token: token,
+           revocation: Keyword.get_lazy(opts, :revocation, fn -> :atomics.new(1, []) end),
+           drain_owner: nil,
+           prompt_scoped?: prompt_scoped?,
+           cleanup_jobs_on_exit?: not prompt_scoped?,
            backend: backend,
            ctx: %{workdir: workdir, session_pid: session_pid},
            help: help,
            request_id: nil,
+           prompt: nil,
            help_calls: %{},
            tracked_jobs: MapSet.new(),
            acceptor_pid: acceptor_pid
@@ -113,18 +135,28 @@ defmodule MingaAntigravity.MCPServer do
 
   def handle_call(:help_context, _from, state), do: {:reply, state.help, state}
 
-  def handle_call({:call_tool, @help_name, _args}, _from, %{help: nil} = state) do
+  def handle_call({:call_tool, name, args}, from, state) do
+    if :atomics.get(state.revocation, 1) == 0 do
+      call_admitted_tool(name, args, from, state)
+    else
+      {:reply, {:error, :stale_invocation}, state}
+    end
+  end
+
+  defp call_admitted_tool(@help_name, _args, _from, %{help: nil} = state) do
     {:reply, {:error, "Unknown tool: #{@help_name}"}, state}
   end
 
-  def handle_call({:call_tool, @help_name, _args}, _from, %{request_id: nil} = state) do
+  defp call_admitted_tool(@help_name, _args, _from, %{request_id: nil} = state) do
     {:reply, {:error, :stale_request}, state}
   end
 
-  def handle_call({:call_tool, @help_name, args}, from, state) do
+  defp call_admitted_tool(@help_name, args, from, state) do
     {module, session, binding} = state.help
     request_id = state.request_id
     server = self()
+
+    if map_size(state.help_calls) == 0, do: notify_help_pending(state, true)
 
     {worker, monitor} =
       :erlang.spawn_opt(
@@ -138,18 +170,24 @@ defmodule MingaAntigravity.MCPServer do
     {:noreply, %{state | help_calls: Map.put(state.help_calls, worker, {monitor, from})}}
   end
 
-  def handle_call({:call_tool, name, args}, _from, state) do
+  defp call_admitted_tool(name, _args, _from, %{prompt_scoped?: true, request_id: nil} = state)
+       when name in ["minga_start_job", "minga_cancel_job"],
+       do: {:reply, {:error, :stale_request}, state}
+
+  defp call_admitted_tool(name, args, _from, state) do
     {result, next_state} = dispatch_tool(name, args, state)
     {:reply, result, next_state}
   end
 
   @impl GenServer
-  def handle_cast({:set_request, request_id}, state) do
+  def handle_cast({:set_request, request_id, prompt}, state) do
     retire_help_calls(state)
-    {:noreply, %{state | request_id: request_id, help_calls: %{}}}
+    {:noreply, %{state | request_id: request_id, prompt: prompt, help_calls: %{}}}
   end
 
-  def handle_cast(:retire, state), do: {:stop, :normal, state}
+  def handle_cast({:revoke, owner}, state), do: {:stop, :normal, %{state | drain_owner: owner}}
+
+  def handle_cast(:retire, state), do: {:stop, :normal, %{state | cleanup_jobs_on_exit?: true}}
 
   @impl GenServer
   def handle_info({:help_result, worker, result}, state) do
@@ -170,17 +208,23 @@ defmodule MingaAntigravity.MCPServer do
   def format_status(status), do: Map.update!(status, :state, &Map.delete(&1, :help))
 
   @impl GenServer
-  def terminate(_reason, state) do
+  def terminate(reason, state) do
     retire_help_calls(state)
     :gen_tcp.close(state.listen_socket)
 
-    Enum.each(state.tracked_jobs, fn job_id ->
-      try do
-        _ = state.backend.cancel_job(state.ctx, job_id)
-      catch
-        _, _ -> :ok
-      end
-    end)
+    if state.cleanup_jobs_on_exit? and :atomics.get(state.revocation, 1) == 0 do
+      Enum.each(state.tracked_jobs, fn job_id ->
+        try do
+          _ = state.backend.cancel_job(state.ctx, job_id)
+        catch
+          _, _ -> :ok
+        end
+      end)
+    end
+
+    if reason == :normal and is_pid(state.drain_owner) do
+      send(state.drain_owner, {:mcp_drained, self()})
+    end
 
     :ok
   end
@@ -200,13 +244,28 @@ defmodule MingaAntigravity.MCPServer do
     case Map.pop(state.help_calls, worker) do
       {{monitor, from}, calls} ->
         Process.demonitor(monitor, [:flush])
-        GenServer.reply(from, result)
+
+        if :atomics.get(state.revocation, 1) == 0 do
+          GenServer.reply(from, result)
+          if map_size(calls) == 0, do: notify_help_pending(state, false)
+        else
+          GenServer.reply(from, {:error, :stale_invocation})
+        end
+
         %{state | help_calls: calls}
 
       {nil, _calls} ->
         state
     end
   end
+
+  @spec notify_help_pending(state(), boolean()) :: :ok
+  defp notify_help_pending(%{prompt: {owner, rpc_id}}, pending?) do
+    send(owner, {:mcp_help_pending, self(), rpc_id, pending?})
+    :ok
+  end
+
+  defp notify_help_pending(_state, _pending?), do: :ok
 
   @spec retire_help_calls(state()) :: :ok
   defp retire_help_calls(state) do

@@ -34,6 +34,8 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 2. Open `/model` in the agent chat buffer and select **Antigravity**, or one of its models (`/model antigravity:gemini-4-carbon`). The models are listed with `agy models` in the background once the extension loads, one row per model; pick its thinking level from the chat header or with `/thinking`.
 3. Chat normally. Tool calls, streaming responses, context usage, and interactive approval prompts run inside Minga's agent panel while `agy acp` manages the underlying session on your local Google account.
 
+If a response times out, Minga keeps the partial reply and tool history. Antigravity never resends the prompt. Review unfinished tool calls before sending a follow-up. A follow-up can use the same CLI session only after `agy` confirms the previous prompt ended. When IDE tools were connected, the CLI must also reconnect them through a fresh endpoint. If those steps do not finish, Antigravity refuses the follow-up without restarting `agy` or cancelling earlier Minga jobs. Minga builds with [chat timeout recovery](https://github.com/getminga/minga/pull/6703) recognize this failure as a timeout. Older builds show a regular chat error.
+
 ## Options
 
 - `:binary` (default `"agy"`): Executable name or path for the Antigravity CLI.
@@ -42,6 +44,7 @@ extension :minga_antigravity, path: "~/code/self/minga-antigravity"
 - `:agent` (default `nil`): Optional custom agent name passed via `--agent`.
 - `:sandbox` (default `false`): Pass `--sandbox` to `agy acp`.
 - `:idle_timeout_ms` (default `600_000`): Milliseconds of inactivity before reaping the idle `agy acp` subprocess (`0` disables).
+- `:prompt_timeout_ms` (default `120_000`): Milliseconds without progress before an active prompt times out (`0` disables). Time spent waiting for your approval or answer does not count.
 - `:ide_mcp` (default `true`): Expose installed Help, live Minga buffers, LSP diagnostics, and background jobs to `agy` via a localhost HTTP MCP server.
 
 ## IDE MCP Tools
