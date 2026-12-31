@@ -40,7 +40,7 @@ defmodule MingaAntigravity.Provider do
            recovery: nil
          }
 
-  @typep endpoint :: {pid(), reference()}
+  @typep endpoint :: {pid(), :atomics.atomics_ref()}
 
   @typep pending_rpc ::
            {:init, GenServer.from() | nil}
@@ -275,7 +275,9 @@ defmodule MingaAntigravity.Provider do
   end
 
   def handle_call({:send_prompt, _request}, _from, %{reset_from: from} = state)
-      when from != nil, do: {:reply, {:error, :busy}, state}
+      when from != nil do
+    {:reply, {:error, :busy}, state}
+  end
 
   def handle_call({:send_prompt, request}, _from, %{blocked_reason: reason} = state)
       when is_binary(reason) do
@@ -331,7 +333,9 @@ defmodule MingaAntigravity.Provider do
     do: {:reply, {:error, :busy}, state}
 
   def handle_call(:new_session, _from, %{setup_timer: timer, retiring_endpoint: nil} = state)
-      when timer != nil, do: {:reply, {:error, :session_not_ready}, state}
+      when timer != nil do
+    {:reply, {:error, :session_not_ready}, state}
+  end
 
   def handle_call(:new_session, from, state) do
     state = cancel_idle_timer(state)
@@ -1003,7 +1007,9 @@ defmodule MingaAntigravity.Provider do
            queued_prompt: {_, _}
          } = state
        )
-       when is_binary(sid), do: rebind_session(state, sid)
+       when is_binary(sid) do
+    rebind_session(state, sid)
+  end
 
   defp dispatch_queued_prompt(
          %{acp_session_id: sid, setup_timer: nil, cancelling_prompt: nil} = state
@@ -1460,7 +1466,9 @@ defmodule MingaAntigravity.Provider do
   end
 
   defp set_acp_config(%{setup_timer: timer} = state, _config_id, _value, _from, _reply_value)
-       when timer != nil, do: {:reply, {:error, :session_not_ready}, state}
+       when timer != nil do
+    {:reply, {:error, :session_not_ready}, state}
+  end
 
   defp set_acp_config(state, config_id, value, from, reply_value) do
     params = Protocol.set_config_option_params(state.acp_session_id, config_id, value)

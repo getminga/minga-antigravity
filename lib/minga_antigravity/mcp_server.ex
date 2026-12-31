@@ -29,7 +29,7 @@ defmodule MingaAntigravity.MCPServer do
            listen_socket: :gen_tcp.socket(),
            port: :inet.port_number(),
            token: String.t(),
-           revocation: reference(),
+           revocation: :atomics.atomics_ref(),
            drain_owner: pid() | nil,
            prompt_scoped?: boolean(),
            cleanup_jobs_on_exit?: boolean(),
@@ -63,7 +63,7 @@ defmodule MingaAntigravity.MCPServer do
   end
 
   @doc "Revokes access immediately and reports when the endpoint drains without cancelling jobs."
-  @spec revoke(GenServer.server(), reference()) :: :ok
+  @spec revoke(GenServer.server(), :atomics.atomics_ref()) :: :ok
   def revoke(server, revocation) do
     :atomics.put(revocation, 1, 1)
     GenServer.cast(server, {:revoke, self()})

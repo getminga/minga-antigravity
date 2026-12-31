@@ -759,13 +759,14 @@ defmodule MingaAntigravity.ProviderTest do
     send(new_offer, {:tool_approval_response, "reused-tool", :approve})
     assert_receive {:agent_provider_event, "second", %Event.AgentEnd{}}, 2_000
 
-    assert for(
-             %{"method" => "permission_response", "response" => response} <- read_records(records),
-             do: response["result"]["outcome"]
-           ) == [
-             %{"outcome" => "cancelled"},
-             %{"outcome" => "cancelled"}
-           ]
+    responses = read_records(records)
+
+    outcomes =
+      for %{"method" => "permission_response", "response" => response} <- responses do
+        response["result"]["outcome"]
+      end
+
+    assert outcomes == [%{"outcome" => "cancelled"}, %{"outcome" => "cancelled"}]
 
     GenServer.stop(pid)
   end
