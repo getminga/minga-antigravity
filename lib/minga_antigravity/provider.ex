@@ -30,6 +30,7 @@ defmodule MingaAntigravity.Provider do
   @unconfirmed_cancel "Antigravity did not confirm that the previous prompt ended. Review its tool activity before opening another session."
   @question_request_module Module.concat(Event, QuestionRequest)
   @host_session_module Module.concat(MingaAgent, Session)
+  @host_transcript_module Module.concat(@host_session_module, Transcript)
 
   # The runtime supports :timeout on the same Error struct shipped by SDK 0.2.2.
   @typep prompt_error_kind :: Event.error_kind() | :timeout
@@ -39,6 +40,8 @@ defmodule MingaAntigravity.Provider do
            provider: String.t(),
            recovery: nil
          }
+
+  @typep timeout_host :: :standalone | {module(), module()}
 
   @typep endpoint :: {pid(), :atomics.atomics_ref()}
 
@@ -236,7 +239,8 @@ defmodule MingaAntigravity.Provider do
       active_request_id: nil,
       active_prompt_rpc_id: nil,
       prompt_timeout_ms: prompt_timeout_ms,
-      typed_timeout_events?: typed_timeout_events?(),
+      typed_timeout_events?:
+        opts |> Keyword.get_lazy(:timeout_host, &timeout_host/0) |> typed_timeout_events?(),
       prompt_timer: nil,
       cancelling_prompt: nil,
       pending_permissions: %{},
@@ -2323,22 +2327,30 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
-  @spec typed_timeout_events?() :: boolean()
-  defp typed_timeout_events? do
-    if Code.ensure_loaded?(Minga.Extension.Supervisor) do
-      Code.ensure_loaded?(@host_session_module) and
-        function_exported?(@host_session_module, :transcript_error_message, 2) and
-        accepts_typed_timeout?()
-    else
-      true
-    end
+  @spec timeout_host() :: timeout_host()
+  defp timeout_host do
+    if Code.ensure_loaded?(Minga.Extension.Supervisor),
+      do: {@host_session_module, @host_transcript_module},
+      else: :standalone
   end
 
-  @spec accepts_typed_timeout?() :: boolean()
-  defp accepts_typed_timeout? do
-    # Older Minga versions share the struct, but their chat error formatter has no :timeout clause.
+  @spec typed_timeout_events?(timeout_host()) :: boolean()
+  defp typed_timeout_events?(:standalone), do: true
+
+  defp typed_timeout_events?({session, transcript}) do
+    # Minga #6709 added partial_answer/1 alongside the guard against replaying external turns.
+    # Hosts with only the timeout formatter can still offer to resend an Antigravity prompt.
+    Code.ensure_loaded?(transcript) and
+      function_exported?(transcript, :partial_answer, 1) and
+      Code.ensure_loaded?(session) and
+      function_exported?(session, :transcript_error_message, 2) and
+      accepts_typed_timeout?(session)
+  end
+
+  @spec accepts_typed_timeout?(module()) :: boolean()
+  defp accepts_typed_timeout?(session) do
     event = %Event.Error{kind: :timeout, message: "The Antigravity response timed out."}
-    is_binary(apply(@host_session_module, :transcript_error_message, [event, "antigravity"]))
+    is_binary(apply(session, :transcript_error_message, [event, "antigravity"]))
   rescue
     FunctionClauseError -> false
   end

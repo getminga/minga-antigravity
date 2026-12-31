@@ -12,6 +12,23 @@ defmodule MingaAntigravity.ProviderTest do
     defstruct [:tool_call_id, :question, :reply_to]
   end
 
+  defmodule LegacyTimeoutFormatter do
+    def transcript_error_message(%Event.Error{kind: :unknown, message: message}, _provider),
+      do: message
+  end
+
+  defmodule TimeoutFormatter do
+    def transcript_error_message(%Event.Error{kind: :timeout, message: message}, _provider),
+      do: message
+  end
+
+  defmodule LegacyTranscript do
+  end
+
+  defmodule NoReplayTranscript do
+    def partial_answer(_transcript), do: ""
+  end
+
   defmodule JobBackend do
     def list_jobs(%{session_pid: test}) do
       send(test, {:listing_jobs, self()})
@@ -263,7 +280,9 @@ defmodule MingaAntigravity.ProviderTest do
           text = blocks[0].get("text", "")
           if record_prompts:
               record_event({"method": method, "params": msg["params"]})
-          if text in ("RPC_TIMEOUT", "HOLD_TIMEOUT"):
+          if text == "RPC_TIMEOUT_WITHOUT_TOOLS":
+              rpc_error(mid, {"code": -32603, "message": "Upstream failed", "data": {"status": "DEADLINE_EXCEEDED"}})
+          elif text in ("RPC_TIMEOUT", "HOLD_TIMEOUT"):
               text_delta(sid, "Partial answer")
               update(sid, {"sessionUpdate": "tool_call", "toolCallId": "effect", "name": "run_command"})
               update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "effect",
@@ -568,29 +587,39 @@ defmodule MingaAntigravity.ProviderTest do
     GenServer.stop(pid)
   end
 
-  test "older hosts receive a non-replayable error that preserves the timeout guidance" do
-    {dir, _records, wrapper} = recorded_mock_acp()
-    {:ok, pid} = Provider.start_link(subscriber: self(), workdir: dir, binary: wrapper)
-    :sys.replace_state(pid, fn state -> %{state | typed_timeout_events?: false} end)
+  @timeout_guidance "Antigravity did not finish its response before the deadline. Review any unfinished tool calls before sending a follow-up."
 
-    assert :ok = send_test_prompt(pid, "legacy-timeout", "RPC_TIMEOUT")
-    assert_timeout_progress("legacy-timeout")
+  for {host, modules, kind, message} <- [
+        {"before #6703", {LegacyTimeoutFormatter, LegacyTranscript}, :unknown, @timeout_guidance},
+        {"#6703 without #6709", {TimeoutFormatter, LegacyTranscript}, :unknown,
+         @timeout_guidance},
+        {"with #6709", {TimeoutFormatter, NoReplayTranscript}, :timeout, "Upstream failed"}
+      ] do
+    test "uses safe timeout events on Minga #{host} when the CLI reports no tools" do
+      {dir, records, wrapper} = recorded_mock_acp(%{"MOCK_RECORD_PROMPTS" => "1"})
 
-    assert_receive {:agent_provider_event, "legacy-timeout",
-                    %Event.ToolEnd{tool_call_id: "effect", outcome: :error}},
-                   2_000
+      {:ok, pid} =
+        Provider.start_link(
+          subscriber: self(),
+          workdir: dir,
+          binary: wrapper,
+          timeout_host: unquote(modules)
+        )
 
-    # The legacy :unknown formatter preserves this wording. "Timed out" is rewritten as
-    # a network error that tells the user to try again; :provider_error drops the text.
-    assert_receive {:agent_provider_event, "legacy-timeout",
-                    %Event.Error{kind: :unknown, recovery: nil, message: message}},
-                   2_000
+      assert :ok = send_test_prompt(pid, "host-timeout", "RPC_TIMEOUT_WITHOUT_TOOLS")
+      assert_receive {:agent_provider_event, "host-timeout", %Event.AgentStart{}}, 2_000
+      kind = unquote(kind)
+      message = unquote(message)
 
-    assert message ==
-             "Antigravity did not finish its response before the deadline. Review any unfinished tool calls before sending a follow-up."
+      assert_receive {:agent_provider_event, "host-timeout",
+                      %Event.Error{kind: ^kind, recovery: nil, message: ^message}},
+                     2_000
 
-    assert_receive {:agent_provider_event, "legacy-timeout", %Event.AgentEnd{}}, 2_000
-    GenServer.stop(pid)
+      assert_receive {:agent_provider_event, "host-timeout", %Event.AgentEnd{}}, 2_000
+      refute_received {:agent_provider_event, "host-timeout", %Event.ToolStart{}}
+      assert prompt_records(records) == [{"sess-1", "RPC_TIMEOUT_WITHOUT_TOOLS"}]
+      GenServer.stop(pid)
+    end
   end
 
   test "fences late ACP output until the exact prompt has a terminal reply" do

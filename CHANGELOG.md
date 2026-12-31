@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Antigravity ends the turn when `agy` reports a response timeout or stops responding. Minga keeps the partial answer and tool output, and the extension never resends the interrupted prompt. Review unfinished tools before sending a follow-up. Minga builds with [chat timeout recovery](https://github.com/getminga/minga/pull/6703) show a timeout. Older builds show a regular chat error.
+- Antigravity ends the turn when `agy` reports a response timeout or stops responding. Minga keeps the partial answer and tool output, and the extension never resends the interrupted prompt. Review unfinished tools before sending a follow-up. Minga builds with the [external-provider no-replay guard](https://github.com/getminga/minga/pull/6709) show a timeout without offering Retry. Builds without that guard, including builds that only have [the earlier timeout handling](https://github.com/getminga/minga/pull/6703), show a regular chat error instead.
 - Set `:prompt_timeout_ms` to change how long Antigravity waits without a progress update. The default is two minutes, excluding time spent waiting for a question or approval. Set it to `0` to turn off local response timeouts.
 - Follow-up messages wait for the CLI to confirm the previous prompt ended and, when IDE tools are enabled, reconnect to a fresh endpoint. If that cannot be confirmed, Antigravity refuses the follow-up without restarting the CLI or cancelling earlier Minga jobs.
 
