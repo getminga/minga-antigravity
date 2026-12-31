@@ -261,6 +261,10 @@ defmodule MingaAntigravity.Protocol do
     %{"outcome" => %{"outcome" => "selected", "optionId" => option_id}}
   end
 
+  @doc "Builds a `session/request_permission` response when the prompt is no longer active."
+  @spec permission_cancelled() :: map()
+  def permission_cancelled, do: %{"outcome" => %{"outcome" => "cancelled"}}
+
   @doc "Picks the matching `optionId` from `session/request_permission` options for a Minga approval decision."
   @spec pick_permission_option([map()], atom()) :: String.t() | nil
   def pick_permission_option(options, decision) when is_list(options) do
@@ -277,7 +281,7 @@ defmodule MingaAntigravity.Protocol do
         %{"optionId" => id} -> id
         _other -> nil
       end
-    end) || fallback_option_id(options, decision)
+    end)
   end
 
   @doc "Decodes one JSON line from `agy acp --stdio` stdout."
@@ -732,15 +736,6 @@ defmodule MingaAntigravity.Protocol do
         {:tool_update, id, name, output}
     end
   end
-
-  @spec fallback_option_id([map()], atom()) :: String.t() | nil
-  defp fallback_option_id([], _decision), do: nil
-
-  defp fallback_option_id(options, :reject) do
-    options |> List.last() |> Map.get("optionId")
-  end
-
-  defp fallback_option_id([first | _rest], _decision), do: Map.get(first, "optionId")
 
   @spec build_elicitation_meta(map(), map(), map()) ::
           {:ok, elicitation_meta()} | {:error, String.t()}
