@@ -25,27 +25,33 @@ defmodule MingaAntigravity.SessionMap do
       when is_binary(minga_session_id) and is_binary(acp_session_id) do
     now = System.os_time(:millisecond)
 
-    updated =
-      opts
-      |> load_entries()
-      |> Enum.reject(&(Map.get(&1, "minga_id") == minga_session_id))
-      |> then(fn rest ->
-        [%{"minga_id" => minga_session_id, "acp_id" => acp_session_id, "ts" => now} | rest]
-      end)
-      |> Enum.take(@max_entries)
+    entry = %{"minga_id" => minga_session_id, "acp_id" => acp_session_id, "ts" => now}
 
-    save_entries(updated, opts)
+    update_entries(opts, fn entries ->
+      rest = Enum.reject(entries, &(Map.get(&1, "minga_id") == minga_session_id))
+      Enum.take([entry | rest], @max_entries)
+    end)
   end
 
   @doc "Deletes any recorded ACP session ID for `minga_session_id`."
   @spec delete(String.t(), keyword()) :: :ok | {:error, term()}
   def delete(minga_session_id, opts \\ []) when is_binary(minga_session_id) do
-    updated =
-      opts
-      |> load_entries()
-      |> Enum.reject(&(Map.get(&1, "minga_id") == minga_session_id))
+    update_entries(
+      opts,
+      &Enum.reject(&1, fn entry -> Map.get(entry, "minga_id") == minga_session_id end)
+    )
+  end
 
-    save_entries(updated, opts)
+  @spec update_entries(keyword(), ([map()] -> [map()])) :: :ok | {:error, term()}
+  defp update_entries(opts, update) do
+    store = if path = opts[:store_path], do: Path.expand(path), else: :extension_storage
+    lock = {{__MODULE__, store}, self()}
+
+    # Atomic replacement protects readers, but writers must also share the read and update.
+    case :global.trans(lock, fn -> save_entries(update.(load_entries(opts)), opts) end, [node()]) do
+      :aborted -> {:error, :session_map_lock_unavailable}
+      result -> result
+    end
   end
 
   @spec load_entries(keyword()) :: [map()]

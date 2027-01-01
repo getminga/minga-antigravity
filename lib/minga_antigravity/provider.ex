@@ -789,8 +789,7 @@ defmodule MingaAntigravity.Provider do
         block_session(state, kind, message)
 
       {{:session_resume, target_id, _method}, {:ok, result}} ->
-        state = %{state | replaying?: false, resume_session_id: nil}
-        on_session_created(state, Map.put_new(result, "sessionId", target_id))
+        finish_session_resume(state, target_id, result, "resuming")
 
       {{:session_resume, target_id, method}, {:error, err}} ->
         handle_resume_error(state, target_id, method, err)
@@ -815,20 +814,7 @@ defmodule MingaAntigravity.Provider do
         fail_prompt_turn(state, req_id, kind, message)
 
       {{:session_rebind, target_id}, {:ok, result}} ->
-        case Map.get(result, "sessionId", target_id) do
-          ^target_id ->
-            on_session_created(
-              %{state | replaying?: false},
-              Map.put_new(result, "sessionId", target_id)
-            )
-
-          _other ->
-            block_session(
-              state,
-              :request_admission_refused,
-              "Antigravity returned another session while reconnecting. No new prompt was sent."
-            )
-        end
+        finish_session_resume(state, target_id, result, "reconnecting")
 
       {{:session_rebind, _target_id}, {:error, err}} ->
         block_session(
@@ -927,6 +913,24 @@ defmodule MingaAntigravity.Provider do
           "session/new",
           Protocol.session_new_params(state.workdir, mcp_servers),
           {:session_new, nil}
+        )
+    end
+  end
+
+  @spec finish_session_resume(state(), String.t(), map(), String.t()) :: state()
+  defp finish_session_resume(state, target_id, result, action) do
+    case Map.get(result, "sessionId", target_id) do
+      ^target_id ->
+        on_session_created(
+          %{state | replaying?: false},
+          Map.put_new(result, "sessionId", target_id)
+        )
+
+      _other ->
+        block_session(
+          state,
+          :request_admission_refused,
+          "Antigravity returned another session while #{action}. No new prompt was sent."
         )
     end
   end
