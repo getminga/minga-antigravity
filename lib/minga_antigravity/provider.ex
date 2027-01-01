@@ -1605,7 +1605,8 @@ defmodule MingaAntigravity.Provider do
     {status, data_code} = rpc_error_indicators(err)
 
     code in [408, 504] or status in [408, 504, "DEADLINE_EXCEEDED"] or
-      data_code in [408, 504, "DEADLINE_EXCEEDED"]
+      data_code in [408, 504, "DEADLINE_EXCEEDED"] or
+      response_timeout_message?(String.downcase(message))
   end
 
   defp initial_config_unresolved?(_err), do: true

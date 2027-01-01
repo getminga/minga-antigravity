@@ -1908,6 +1908,9 @@ defmodule MingaAntigravity.ProviderTest do
            "message" => "Config deadline exceeded",
            "data" => %{"status" => "DEADLINE_EXCEEDED"}
          }, "Config deadline exceeded"},
+        {"session/resume", "resumed",
+         %{"code" => -32_603, "message" => "Antigravity config deadline exceeded"},
+         "Antigravity config deadline exceeded"},
         {"session/load", "replacement", "stall", "did not finish session setup"}
       ] do
     @tag :tmp_dir
