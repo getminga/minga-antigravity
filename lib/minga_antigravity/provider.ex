@@ -115,9 +115,8 @@ defmodule MingaAntigravity.Provider do
          }
 
   defguardp restoring_saved_session?(state)
-            when state.setup_timer != nil and state.acp_session_id == nil and
-                   state.rebind_session_id == nil and
-                   (is_binary(state.resume_session_id) or is_binary(state.last_acp_session_id))
+            when state.setup_timer != nil and state.rebind_session_id == nil and
+                   is_binary(state.resume_session_id)
 
   @impl MingaAgent.Provider
   @spec start_link(MingaAgent.Provider.opts()) :: GenServer.on_start()
@@ -881,17 +880,12 @@ defmodule MingaAntigravity.Provider do
         |> apply_reported_config(result)
         |> initial_config_settled(config_id)
 
-      # The session keeps what it started on. Minga still shows the requested model and level, so
-      # every prompt fails with the reason until one is picked that agy accepts, instead of running
-      # on a model or level the header does not name.
       {{:initial_config, config_id, value, previous}, {:error, err}} ->
-        message =
-          "Antigravity could not switch #{config_label(config_id)} to #{value}: " <>
-            "#{format_rpc_error(err)}. Choose another model or thinking level."
-
-        %{state | config_failures: Map.put(state.config_failures, config_id, message)}
-        |> apply_current_config_option(config_id, previous)
-        |> initial_config_settled(config_id)
+        if restoring_saved_session?(state) and initial_config_unresolved?(err) do
+          refuse_restore_rpc(state, err)
+        else
+          reject_initial_config(state, config_id, value, previous, err)
+        end
 
       {nil, _reply} ->
         state
@@ -905,7 +899,7 @@ defmodule MingaAntigravity.Provider do
   end
 
   defp start_or_resume_session(state) do
-    case state.resume_session_id || state.last_acp_session_id do
+    case state.resume_session_id do
       target_id when is_binary(target_id) and target_id != "" ->
         cond do
           resume_supported?(state) -> restore_session(state, target_id, :resume)
@@ -968,13 +962,15 @@ defmodule MingaAntigravity.Provider do
 
   @spec handle_resume_error(state(), String.t(), :resume | :load, map()) :: state()
   defp handle_resume_error(state, target_id, method, err) do
-    status = rpc_error_status(err)
+    {status, data_code} = rpc_error_indicators(err)
 
     missing? =
       match?(%{"code" => -32_603, "message" => "Session not found"}, err) and
-        status in [nil, 404, "NOT_FOUND"]
+        status in [nil, 404, "NOT_FOUND"] and data_code in [nil, 404, "NOT_FOUND"]
 
-    method_not_found? = match?(%{"code" => -32_601}, err) and status in [nil, "UNIMPLEMENTED"]
+    method_not_found? =
+      match?(%{"code" => -32_601}, err) and
+        status in [nil, "UNIMPLEMENTED"] and data_code in [nil, "UNIMPLEMENTED"]
 
     cond do
       method == :resume and (method_not_found? or missing?) and load_supported?(state) ->
@@ -1049,15 +1045,9 @@ defmodule MingaAntigravity.Provider do
     requested_level = present(state.requested_thinking_level)
     thinking_options = find_config_options(config_options, "thought_level")
 
-    if is_binary(state.minga_session_id) and state.minga_session_id != "" do
-      _ = SessionMap.put(state.minga_session_id, session_id, state.session_store_opts)
-    end
-
     state = %{
       state
       | acp_session_id: session_id,
-        last_acp_session_id: session_id,
-        resume_session_id: nil,
         models: models,
         catalog: catalog,
         config_failures: %{},
@@ -1066,11 +1056,22 @@ defmodule MingaAntigravity.Provider do
         thinking_options: thinking_options
     }
 
+    # A restored or replacement ID stays provisional until initial configuration settles.
+    state = if restoring_saved_session?(state), do: state, else: remember_session(state)
+
     # The model first, then its level, so the session ends on the pair Minga asked for.
     state
     |> send_initial_config("model", requested_model, acp_current_model)
     |> send_initial_config("thought_level", requested_level, acp_thinking_level)
     |> finish_session_setup()
+  end
+
+  defp remember_session(%{acp_session_id: session_id} = state) do
+    if is_binary(state.minga_session_id) and state.minga_session_id != "" do
+      _ = SessionMap.put(state.minga_session_id, session_id, state.session_store_opts)
+    end
+
+    %{state | last_acp_session_id: session_id, resume_session_id: nil}
   end
 
   # Only start a prompt after session setup and any previous prompt have both settled.
@@ -1598,6 +1599,28 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
+  # A write failure or deadline leaves it unknown whether agy applied the change.
+  defp initial_config_unresolved?(%{"code" => code, "message" => message} = err)
+       when is_integer(code) and is_binary(message) do
+    {status, data_code} = rpc_error_indicators(err)
+
+    code in [408, 504] or status in [408, 504, "DEADLINE_EXCEEDED"] or
+      data_code in [408, 504, "DEADLINE_EXCEEDED"]
+  end
+
+  defp initial_config_unresolved?(_err), do: true
+
+  # A definite rejection keeps the session usable once Minga picks a config agy accepts.
+  defp reject_initial_config(state, config_id, value, previous, err) do
+    message =
+      "Antigravity could not switch #{config_label(config_id)} to #{value}: " <>
+        "#{format_rpc_error(err)}. Choose another model or thinking level."
+
+    %{state | config_failures: Map.put(state.config_failures, config_id, message)}
+    |> apply_current_config_option(config_id, previous)
+    |> initial_config_settled(config_id)
+  end
+
   @spec initial_config_settled(state(), String.t()) :: state()
   defp initial_config_settled(state, config_id) do
     %{state | initial_pending: Map.delete(state.initial_pending, config_id)}
@@ -1834,7 +1857,8 @@ defmodule MingaAntigravity.Provider do
           | port: port,
             os_pid: port_os_pid(port),
             line_buffer: [],
-            capabilities: %{}
+            capabilities: %{},
+            resume_session_id: state.resume_session_id || state.last_acp_session_id
         }
 
         init_params =
@@ -1888,6 +1912,15 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
+  defp finish_session_setup(%{initial_pending: pending} = state)
+       when map_size(pending) == 0 and restoring_saved_session?(state) do
+    if current_endpoint_lost?(state) do
+      quarantine_endpoint_loss(state)
+    else
+      state |> remember_session() |> cancel_session_setup() |> dispatch_queued_prompt()
+    end
+  end
+
   defp finish_session_setup(%{initial_pending: pending} = state) when map_size(pending) == 0 do
     state |> cancel_session_setup() |> dispatch_queued_prompt()
   end
@@ -1911,6 +1944,9 @@ defmodule MingaAntigravity.Provider do
     cond do
       is_binary(state.rebind_session_id) ->
         fail_rebind_endpoint(state)
+
+      restoring_saved_session?(state) ->
+        refuse_session_restore(state, "Antigravity's IDE tool endpoint exited during setup.")
 
       state.active_prompt_rpc_id != nil ->
         block_session(
@@ -2437,6 +2473,7 @@ defmodule MingaAntigravity.Provider do
     message = format_rpc_error(err)
     lower = String.downcase(message)
     code = Map.get(err, "code")
+    {status, data_code} = rpc_error_indicators(err)
 
     auth_message? =
       String.contains?(lower, [
@@ -2447,7 +2484,8 @@ defmodule MingaAntigravity.Provider do
         "unauthorized",
         "sign in",
         "login required"
-      ]) or code == 401 or rpc_error_status(err) in [401, "UNAUTHENTICATED"] or
+      ]) or code == 401 or status in [401, "UNAUTHENTICATED"] or
+        data_code in [401, "UNAUTHENTICATED"] or
         (code == -32000 and String.contains?(lower, "auth"))
 
     if auth_message? do
@@ -2498,9 +2536,17 @@ defmodule MingaAntigravity.Provider do
     end
   end
 
+  @spec rpc_error_indicators(map()) :: {term(), term()}
+  defp rpc_error_indicators(%{"data" => data}) when is_map(data),
+    do: {data["status"], data["code"]}
+
+  defp rpc_error_indicators(_error), do: {nil, nil}
+
   @spec rpc_error_status(map()) :: term()
-  defp rpc_error_status(%{"data" => data}) when is_map(data), do: data["status"] || data["code"]
-  defp rpc_error_status(_error), do: nil
+  defp rpc_error_status(err) do
+    {status, code} = rpc_error_indicators(err)
+    status || code
+  end
 
   @spec response_timeout_message?(String.t()) :: boolean()
   defp response_timeout_message?(message) do

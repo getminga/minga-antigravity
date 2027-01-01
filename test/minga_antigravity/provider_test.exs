@@ -178,7 +178,7 @@ defmodule MingaAntigravity.ProviderTest do
           sys.exit(2)
       elif failure == "empty":
           reply(mid, session_payload(""))
-      else:
+      elif failure != "stall":
           rpc_error(mid, failure)
       return True
 
@@ -288,7 +288,7 @@ defmodule MingaAntigravity.ProviderTest do
       elif method == "session/set_config_option":
           params = msg.get("params", {})
           record_event({"method": method, "params": params})
-          if stall_setup == "config":
+          if stall_setup == "config" or fail_restore(mid, method):
               continue
           error = set_config(params.get("configId"), params.get("value"))
           if error:
@@ -1796,6 +1796,30 @@ defmodule MingaAntigravity.ProviderTest do
            "message" => "Session not found",
            "data" => %{"status" => "UNAUTHENTICATED"}
          }, "not signed in"},
+        {:startup, "0", "session/load",
+         %{
+           "code" => -32_603,
+           "message" => "Session not found",
+           "data" => %{"status" => "NOT_FOUND", "code" => 401}
+         }, "Antigravity CLI is not signed in"},
+        {:startup, "1", "session/resume",
+         %{
+           "code" => -32_603,
+           "message" => "Session not found",
+           "data" => %{"status" => 401, "code" => "NOT_FOUND"}
+         }, "not signed in"},
+        {:startup, "1", "session/resume",
+         %{
+           "code" => -32_601,
+           "message" => "Method not found",
+           "data" => %{"status" => "UNIMPLEMENTED", "code" => 401}
+         }, "Run: agy"},
+        {:startup, "1", "session/resume",
+         %{
+           "code" => -32_601,
+           "message" => "Method not found",
+           "data" => %{"status" => 401, "code" => "UNIMPLEMENTED"}
+         }, "Antigravity CLI is not signed in"},
         {:idle, "1", "session/resume", "exit", "exited with status 2"}
       ] do
     @tag :tmp_dir
@@ -1874,6 +1898,149 @@ defmodule MingaAntigravity.ProviderTest do
 
       GenServer.stop(pid)
     end
+  end
+
+  for {method, session, failure, detail} <- [
+        {"session/resume", "resumed", "stall", "did not finish session setup"},
+        {"session/resume", "resumed",
+         %{
+           "code" => -32_603,
+           "message" => "Config deadline exceeded",
+           "data" => %{"status" => "DEADLINE_EXCEEDED"}
+         }, "Config deadline exceeded"},
+        {"session/load", "replacement", "stall", "did not finish session setup"}
+      ] do
+    @tag :tmp_dir
+    @tag restore_stage: :config
+    test "retries the saved chat when initial config for the #{session} session fails (#{detail})",
+         %{tmp_dir: tmp_dir} do
+      method = unquote(method)
+      gate = Path.join(tmp_dir, "config-gate")
+      failure_file = Path.join(tmp_dir, "config-failure.json")
+      failures = %{"session/set_config_option" => unquote(Macro.escape(failure))}
+
+      {failures, candidate, methods} =
+        if method == "session/load" do
+          missing = %{
+            "code" => -32_603,
+            "message" => "Session not found",
+            "data" => %{"status" => "NOT_FOUND", "code" => 404}
+          }
+
+          {Map.put(failures, method, missing), "sess-1", [method, "session/new"]}
+        else
+          {failures, "original-session", [method]}
+        end
+
+      File.write!(failure_file, JSON.encode!(failures))
+
+      {dir, records, wrapper} =
+        recorded_mock_acp(%{
+          "MOCK_RESTORE_FAILURE_GATE" => gate,
+          "MOCK_RESTORE_FAILURE_FILE" => failure_file,
+          "MOCK_RESUME_SUPPORT" => if(method == "session/resume", do: "1", else: "0"),
+          "MOCK_RECORD_INIT" => "1",
+          "MOCK_RECORD_PROMPTS" => "1"
+        })
+
+      store = [store_path: Path.join(tmp_dir, "session_map.json")]
+      assert :ok = MingaAntigravity.SessionMap.put("saved-chat", "original-session", store)
+
+      {:ok, pid} =
+        Provider.start_link(
+          subscriber: self(),
+          workdir: dir,
+          binary: wrapper,
+          session_id: "saved-chat",
+          store_path: store[:store_path],
+          model: "gemini-4-carbon",
+          setup_timeout_ms: 600
+        )
+
+      assert :ok = send_test_prompt(pid, "refused", "do not send this prompt")
+      File.touch!(gate)
+      assert_refused("refused", unquote(detail))
+      assert MingaAntigravity.SessionMap.get("saved-chat", store) == "original-session"
+
+      first_attempt = read_records(records)
+
+      assert Enum.map(first_attempt, & &1["method"]) ==
+               ["initialize" | methods] ++ ["session/set_config_option"]
+
+      assert %{
+               "params" => %{
+                 "sessionId" => ^candidate,
+                 "configId" => "model",
+                 "value" => "gemini-4-carbon"
+               }
+             } = List.last(first_attempt)
+
+      File.rm!(failure_file)
+      assert :ok = send_test_prompt(pid, "retry", "NEW_SESSION_ECHO")
+
+      assert_receive {:agent_provider_event, "retry",
+                      %Event.TextDelta{delta: "original-session"}},
+                     2_000
+
+      assert_receive {:agent_provider_event, "retry", %Event.AgentEnd{}}, 2_000
+
+      assert [
+               %{"method" => "initialize"},
+               %{"method" => ^method, "params" => %{"sessionId" => "original-session"}},
+               %{
+                 "method" => "session/set_config_option",
+                 "params" => %{"sessionId" => "original-session", "value" => "gemini-4-carbon"}
+               },
+               %{"method" => "session/prompt", "params" => %{"sessionId" => "original-session"}}
+             ] = records |> read_records() |> Enum.drop(length(first_attempt))
+
+      GenServer.stop(pid)
+    end
+  end
+
+  @tag restore_stage: :config
+  test "an explicit initial config rejection allows choosing a different model on the saved chat" do
+    {dir, records, wrapper} = recorded_mock_acp(%{"MOCK_RECORD_PROMPTS" => "1"})
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        resume_session_id: "original-session",
+        model: "unknown-model"
+      )
+
+    assert :ok = send_test_prompt(pid, "rejected", "do not send this prompt")
+
+    assert_receive {:agent_provider_event, "rejected",
+                    %Event.Error{kind: :provider_error, message: message}},
+                   2_000
+
+    assert message =~ "Choose another model or thinking level."
+    assert_receive {:agent_provider_event, "rejected", %Event.AgentEnd{}}, 2_000
+    assert :ok = Provider.set_model(pid, "gemini-4-carbon")
+    assert :ok = send_test_prompt(pid, "retry", "NEW_SESSION_ECHO")
+
+    assert_receive {:agent_provider_event, "retry", %Event.TextDelta{delta: "original-session"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "retry", %Event.AgentEnd{}}, 2_000
+
+    assert [
+             %{"method" => "session/resume", "params" => %{"sessionId" => "original-session"}},
+             %{
+               "method" => "session/set_config_option",
+               "params" => %{"value" => "unknown-model"}
+             },
+             %{
+               "method" => "session/set_config_option",
+               "params" => %{"value" => "gemini-4-carbon"}
+             },
+             %{"method" => "session/prompt", "params" => %{"sessionId" => "original-session"}}
+           ] = read_records(records)
+
+    GenServer.stop(pid)
   end
 
   @tag :tmp_dir
