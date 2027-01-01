@@ -66,6 +66,8 @@ defmodule MingaAntigravity.ProviderTest do
   rebind_gate = os.environ.get("MOCK_REBIND_GATE")
   rebind_session_id = os.environ.get("MOCK_REBIND_SESSION_ID")
   exit_on_rebind = os.environ.get("MOCK_EXIT_ON_REBIND") == "1"
+  restore_failure_file = os.environ.get("MOCK_RESTORE_FAILURE_FILE")
+  restore_failure_gate = os.environ.get("MOCK_RESTORE_FAILURE_GATE")
   prompt_gate = os.environ.get("MOCK_PROMPT_GATE")
   stall_setup = os.environ.get("MOCK_STALL_SETUP")
   load_support = os.environ.get("MOCK_LOAD_SUPPORT", "1") == "1"
@@ -163,6 +165,23 @@ defmodule MingaAntigravity.ProviderTest do
           "configOptions": config_options()
       }
 
+  def fail_restore(mid, method):
+      if not restore_failure_file or not os.path.exists(restore_failure_file):
+          return False
+      with open(restore_failure_file) as f:
+          failure = json.load(f).get(method)
+      if failure is None:
+          return False
+      if restore_failure_gate:
+          wait_for_gate(restore_failure_gate)
+      if failure == "exit":
+          sys.exit(2)
+      elif failure == "empty":
+          reply(mid, session_payload(""))
+      else:
+          rpc_error(mid, failure)
+      return True
+
   def finish_rebind(mid, sid):
       if rebind_gate:
           wait_for_gate(rebind_gate)
@@ -216,6 +235,8 @@ defmodule MingaAntigravity.ProviderTest do
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": caps}}), flush=True)
       elif method == "session/new":
           record_event({"method": method, "params": msg.get("params", {})})
+          if fail_restore(mid, method):
+              continue
           session_counter += 1
           sid = f"sess-{session_counter}"
           print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": session_payload(sid)}), flush=True)
@@ -240,7 +261,7 @@ defmodule MingaAntigravity.ProviderTest do
                   reply(cancelled, {"stopReason": "cancelled"})
       elif method == "session/resume":
           record_event({"method": method, "params": msg.get("params", {})})
-          if stall_setup == "resume":
+          if stall_setup == "resume" or fail_restore(mid, method):
               continue
           sid = msg["params"]["sessionId"]
           if sid == "missing-sess":
@@ -249,6 +270,8 @@ defmodule MingaAntigravity.ProviderTest do
               finish_rebind(mid, sid)
       elif method == "session/load":
           record_event({"method": method, "params": msg.get("params", {})})
+          if fail_restore(mid, method):
+              continue
           sid = msg["params"]["sessionId"]
           if sid == "missing-sess":
               print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Session not found"}}), flush=True)
@@ -1681,13 +1704,19 @@ defmodule MingaAntigravity.ProviderTest do
     assert {:ok, "fork-1"} = Provider.fork_session(pid2)
     GenServer.stop(pid2)
 
-    # 4. Missing remote session falls back to session/new with warning
+    # 4. A confirmed missing session is replaced and the new binding is saved.
+    assert :ok =
+             MingaAntigravity.SessionMap.put("missing-chat", "missing-sess",
+               store_path: store_path
+             )
+
     {:ok, pid3} =
       Provider.start_link(
         subscriber: self(),
         workdir: dir,
         binary: wrapper,
-        resume_session_id: "missing-sess"
+        session_id: "missing-chat",
+        store_path: store_path
       )
 
     assert :ok =
@@ -1703,6 +1732,7 @@ defmodule MingaAntigravity.ProviderTest do
     assert warn_msg =~ "Could not resume Antigravity session missing-sess"
     assert_receive {:agent_provider_event, "req-p3", %Event.TextDelta{delta: "sess-1"}}, 2_000
     assert_receive {:agent_provider_event, "req-p3", %Event.AgentEnd{}}, 2_000
+    assert MingaAntigravity.SessionMap.get("missing-chat", store_path: store_path) == "sess-1"
     GenServer.stop(pid3)
   end
 
@@ -1751,6 +1781,230 @@ defmodule MingaAntigravity.ProviderTest do
 
       GenServer.stop(pid)
     end
+  end
+
+  for {stage, resume_support, method, error, detail} <- [
+        {:startup, "1", "session/resume",
+         %{"code" => -32_603, "message" => "Upstream unavailable"}, "Upstream unavailable"},
+        {:idle, "0", "session/load", %{"code" => -32_603, "message" => "Connection reset"},
+         "Connection reset"},
+        {:startup, "0", "session/load", %{"code" => 401, "message" => "Session not found"},
+         "Run: agy"},
+        {:startup, "0", "session/load",
+         %{
+           "code" => -32_603,
+           "message" => "Session not found",
+           "data" => %{"status" => "UNAUTHENTICATED"}
+         }, "not signed in"},
+        {:idle, "1", "session/resume", "exit", "exited with status 2"}
+      ] do
+    @tag :tmp_dir
+    @tag restore_stage: stage
+    test "refuses #{stage} #{method} failure (#{detail}) and retries the saved identity",
+         %{tmp_dir: tmp_dir, restore_stage: stage} do
+      method = unquote(method)
+      failure = unquote(Macro.escape(error))
+      gate = Path.join(tmp_dir, "restore-gate")
+      failure_file = Path.join(tmp_dir, "restore-failure.json")
+      File.write!(failure_file, JSON.encode!(%{method => failure}))
+
+      {dir, records, wrapper} =
+        recorded_mock_acp(%{
+          "MOCK_RESTORE_FAILURE_GATE" => gate,
+          "MOCK_RESTORE_FAILURE_FILE" => failure_file,
+          "MOCK_RESUME_SUPPORT" => unquote(resume_support),
+          "MOCK_RECORD_INIT" => "1",
+          "MOCK_RECORD_PROMPTS" => "1"
+        })
+
+      store = [store_path: Path.join(tmp_dir, "session_map.json")]
+      original = if stage == :startup, do: "original-session", else: "sess-1"
+
+      if stage == :startup do
+        assert :ok = MingaAntigravity.SessionMap.put("saved-chat", original, store)
+      end
+
+      {:ok, pid} =
+        Provider.start_link(
+          subscriber: self(),
+          workdir: dir,
+          binary: wrapper,
+          session_id: "saved-chat",
+          store_path: store[:store_path],
+          idle_timeout_ms: if(stage == :idle, do: 200, else: 0)
+        )
+
+      prior_requests =
+        if stage == :idle do
+          port = :sys.get_state(pid).port
+          monitor = :erlang.monitor(:port, port)
+          assert :ok = send_test_prompt(pid, "warm", "NEW_SESSION_ECHO")
+          assert_receive {:agent_provider_event, "warm", %Event.AgentEnd{}}, 2_000
+          assert_receive {:DOWN, ^monitor, :port, ^port, _reason}, 2_000
+          3
+        else
+          0
+        end
+
+      assert :ok = send_test_prompt(pid, "refused", "do not send this prompt")
+      File.touch!(gate)
+      assert_refused("refused", unquote(detail))
+
+      assert [
+               %{"method" => "initialize"},
+               %{"method" => ^method, "params" => %{"sessionId" => ^original}}
+             ] = records |> read_records() |> Enum.drop(prior_requests)
+
+      assert MingaAntigravity.SessionMap.get("saved-chat", store) == original
+
+      File.rm!(failure_file)
+      assert :ok = send_test_prompt(pid, "retry", "NEW_SESSION_ECHO")
+      assert_receive {:agent_provider_event, "retry", %Event.TextDelta{delta: ^original}}, 2_000
+      assert_receive {:agent_provider_event, "retry", %Event.AgentEnd{}}, 2_000
+
+      assert [
+               %{"method" => "initialize"},
+               %{"method" => ^method, "params" => %{"sessionId" => ^original}},
+               %{"method" => "initialize"},
+               %{"method" => ^method, "params" => %{"sessionId" => ^original}},
+               %{"method" => "session/prompt", "params" => %{"sessionId" => ^original}}
+             ] = records |> read_records() |> Enum.drop(prior_requests)
+
+      assert MingaAntigravity.SessionMap.get("saved-chat", store) == original
+
+      GenServer.stop(pid)
+    end
+  end
+
+  @tag :tmp_dir
+  test "loads the same saved session when the advertised resume method is not found",
+       %{tmp_dir: tmp_dir} do
+    failure_file = Path.join(tmp_dir, "resume-failure.json")
+
+    File.write!(
+      failure_file,
+      JSON.encode!(%{"session/resume" => %{"code" => -32_601, "message" => "Method not found"}})
+    )
+
+    {dir, records, wrapper} =
+      recorded_mock_acp(%{
+        "MOCK_RESTORE_FAILURE_FILE" => failure_file,
+        "MOCK_RECORD_PROMPTS" => "1"
+      })
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        resume_session_id: "original-session"
+      )
+
+    assert :ok = send_test_prompt(pid, "downgraded", "NEW_SESSION_ECHO")
+
+    assert_receive {:agent_provider_event, "downgraded",
+                    %Event.TextDelta{delta: "original-session"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "downgraded", %Event.AgentEnd{}}, 2_000
+
+    refute_received {:agent_provider_event, "downgraded",
+                     %Event.TextDelta{delta: "REPLAYED_HISTORY"}}
+
+    assert [
+             %{"method" => "session/resume", "params" => %{"sessionId" => "original-session"}},
+             %{"method" => "session/load", "params" => %{"sessionId" => "original-session"}},
+             %{"method" => "session/prompt", "params" => %{"sessionId" => "original-session"}}
+           ] = read_records(records)
+
+    GenServer.stop(pid)
+  end
+
+  @tag :tmp_dir
+  test "an empty replacement ID does not overwrite the saved chat or receive its prompt", %{
+    tmp_dir: tmp_dir
+  } do
+    failure_file = Path.join(tmp_dir, "restore-failure.json")
+    gate = Path.join(tmp_dir, "restore-gate")
+
+    File.write!(
+      failure_file,
+      JSON.encode!(%{
+        "session/load" => %{"code" => -32_603, "message" => "Session not found"},
+        "session/new" => "empty"
+      })
+    )
+
+    {dir, records, wrapper} =
+      recorded_mock_acp(%{
+        "MOCK_RESUME_SUPPORT" => "0",
+        "MOCK_RESTORE_FAILURE_FILE" => failure_file,
+        "MOCK_RESTORE_FAILURE_GATE" => gate,
+        "MOCK_RECORD_PROMPTS" => "1"
+      })
+
+    store = [store_path: Path.join(tmp_dir, "session_map.json")]
+    assert :ok = MingaAntigravity.SessionMap.put("saved-chat", "original-session", store)
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        session_id: "saved-chat",
+        store_path: store[:store_path]
+      )
+
+    assert :ok = send_test_prompt(pid, "refused", "do not send this prompt")
+    File.touch!(gate)
+    assert_refused("refused", "did not return a replacement session ID")
+    assert MingaAntigravity.SessionMap.get("saved-chat", store) == "original-session"
+
+    File.rm!(failure_file)
+    assert :ok = send_test_prompt(pid, "retry", "NEW_SESSION_ECHO")
+
+    assert_receive {:agent_provider_event, "retry", %Event.TextDelta{delta: "original-session"}},
+                   2_000
+
+    assert_receive {:agent_provider_event, "retry", %Event.AgentEnd{}}, 2_000
+
+    assert [
+             %{"method" => "session/load", "params" => %{"sessionId" => "original-session"}},
+             %{"method" => "session/new"},
+             %{"method" => "session/load", "params" => %{"sessionId" => "original-session"}},
+             %{"method" => "session/prompt", "params" => %{"sessionId" => "original-session"}}
+           ] = read_records(records)
+
+    GenServer.stop(pid)
+  end
+
+  @tag :tmp_dir
+  test "refuses a saved chat when agy offers neither restore method", %{tmp_dir: tmp_dir} do
+    {dir, records, wrapper} =
+      recorded_mock_acp(%{
+        "MOCK_RESUME_SUPPORT" => "0",
+        "MOCK_LOAD_SUPPORT" => "0",
+        "MOCK_RECORD_PROMPTS" => "1"
+      })
+
+    store = [store_path: Path.join(tmp_dir, "session_map.json")]
+    assert :ok = MingaAntigravity.SessionMap.put("saved-chat", "original-session", store)
+
+    {:ok, pid} =
+      Provider.start_link(
+        subscriber: self(),
+        workdir: dir,
+        binary: wrapper,
+        session_id: "saved-chat",
+        store_path: store[:store_path]
+      )
+
+    assert :ok = send_test_prompt(pid, "unsupported", "do not send this prompt")
+    assert_refused("unsupported", "Update agy to a version that supports session resume or load")
+    assert read_records(records) == []
+    assert MingaAntigravity.SessionMap.get("saved-chat", store) == "original-session"
+
+    GenServer.stop(pid)
   end
 
   test "runs concurrent sessions independently and reaps/respawns idle subprocesses" do

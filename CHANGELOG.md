@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- If `agy` cannot restore a saved chat at startup or after going idle, Antigravity keeps the original conversation linked and does not send your prompt. Fix the reported problem and retry in the same chat. During restore, Antigravity starts a blank session only if `agy` confirms that the saved session is missing.
+
 ## 0.6.0
 
 Requires `minga_sdk` 0.2.2 or later in the 0.2 series. No configuration or saved-session migration is needed.

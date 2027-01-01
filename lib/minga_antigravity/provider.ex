@@ -114,6 +114,11 @@ defmodule MingaAntigravity.Provider do
            queued_prompt: {String.t(), [map()]} | nil
          }
 
+  defguardp restoring_saved_session?(state)
+            when state.setup_timer != nil and state.acp_session_id == nil and
+                   state.rebind_session_id == nil and
+                   (is_binary(state.resume_session_id) or is_binary(state.last_acp_session_id))
+
   @impl MingaAgent.Provider
   @spec start_link(MingaAgent.Provider.opts()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -503,6 +508,18 @@ defmodule MingaAntigravity.Provider do
     {:noreply, %{state | port: nil, os_pid: nil, cancelling_prompt: nil}}
   end
 
+  def handle_info({port, {:exit_status, status}}, %{port: port} = state)
+      when restoring_saved_session?(state) do
+    state =
+      refuse_session_restore(
+        %{state | port: nil, os_pid: nil},
+        "Antigravity exited with status #{status} while restoring the saved chat.",
+        "Check that agy can start and is signed in, then retry this chat."
+      )
+
+    {:noreply, state}
+  end
+
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     state = %{state | port: nil, os_pid: nil}
     message = "agy acp exited with status #{status}"
@@ -657,6 +674,16 @@ defmodule MingaAntigravity.Provider do
     {:noreply, fail_active_request(state, :request_admission_refused, @unconfirmed_cancel)}
   end
 
+  def handle_info({:timeout, timer, :session_setup}, %{setup_timer: timer} = state)
+      when restoring_saved_session?(state) do
+    {:noreply,
+     refuse_session_restore(
+       state,
+       "Antigravity did not finish session setup.",
+       "Check that agy is responding, then retry this chat."
+     )}
+  end
+
   def handle_info({:timeout, timer, :session_setup}, %{setup_timer: timer} = state) do
     message =
       if state.retiring_endpoint do
@@ -770,12 +797,19 @@ defmodule MingaAntigravity.Provider do
         state = %{state | capabilities: capabilities}
         start_or_resume_session(state)
 
+      {{:init, _from}, {:error, err}} when restoring_saved_session?(state) ->
+        refuse_restore_rpc(state, err)
+
       {{:init, _from}, {:error, err}} ->
         {kind, message} = classify_rpc_error(err)
         block_session(state, kind, message)
 
-      {{:session_new, _from}, {:ok, %{"sessionId" => sid} = result}} when is_binary(sid) ->
+      {{:session_new, _from}, {:ok, %{"sessionId" => sid} = result}}
+      when is_binary(sid) and sid != "" ->
         on_session_created(state, result)
+
+      {{:session_new, _from}, {:ok, _malformed}} when restoring_saved_session?(state) ->
+        refuse_session_restore(state, "Antigravity did not return a replacement session ID.")
 
       {{:session_new, _from}, {:ok, _malformed}} ->
         block_session(
@@ -783,6 +817,9 @@ defmodule MingaAntigravity.Provider do
           :request_admission_refused,
           "Antigravity did not return a session ID. No new prompt was sent."
         )
+
+      {{:session_new, _from}, {:error, err}} when restoring_saved_session?(state) ->
+        refuse_restore_rpc(state, err)
 
       {{:session_new, _from}, {:error, err}} ->
         {kind, message} = classify_rpc_error(err)
@@ -868,51 +905,45 @@ defmodule MingaAntigravity.Provider do
   end
 
   defp start_or_resume_session(state) do
-    state = ensure_mcp_server_started(state)
-    mcp_servers = mcp_servers_for_session(state)
-
     case state.resume_session_id || state.last_acp_session_id do
       target_id when is_binary(target_id) and target_id != "" ->
         cond do
-          resume_supported?(state) ->
-            send_rpc(
-              state,
-              "session/resume",
-              Protocol.session_resume_params(target_id, state.workdir, mcp_servers),
-              {:session_resume, target_id, :resume}
-            )
-
-          load_supported?(state) ->
-            send_rpc(
-              %{state | replaying?: true},
-              "session/load",
-              Protocol.session_load_params(target_id, state.workdir, mcp_servers),
-              {:session_resume, target_id, :load}
-            )
-
-          true ->
-            state = %{state | resume_session_id: nil, last_acp_session_id: nil}
-
-            emit(state, state.active_request_id || "system", %Event.SystemMessage{
-              message:
-                "Antigravity ACP server does not support resuming session #{target_id}; started a new session.",
-              level: :warning
-            })
-
-            send_rpc(
-              state,
-              "session/new",
-              Protocol.session_new_params(state.workdir, mcp_servers),
-              {:session_new, nil}
-            )
+          resume_supported?(state) -> restore_session(state, target_id, :resume)
+          load_supported?(state) -> restore_session(state, target_id, :load)
+          true -> refuse_unsupported_restore(state)
         end
 
       _none ->
+        state = ensure_mcp_server_started(state)
+
         send_rpc(
           state,
           "session/new",
-          Protocol.session_new_params(state.workdir, mcp_servers),
+          Protocol.session_new_params(state.workdir, mcp_servers_for_session(state)),
           {:session_new, nil}
+        )
+    end
+  end
+
+  defp restore_session(state, target_id, method) do
+    state = ensure_mcp_server_started(state)
+    mcp_servers = mcp_servers_for_session(state)
+
+    case method do
+      :resume ->
+        send_rpc(
+          state,
+          "session/resume",
+          Protocol.session_resume_params(target_id, state.workdir, mcp_servers),
+          {:session_resume, target_id, :resume}
+        )
+
+      :load ->
+        send_rpc(
+          %{state | replaying?: true},
+          "session/load",
+          Protocol.session_load_params(target_id, state.workdir, mcp_servers),
+          {:session_resume, target_id, :load}
         )
     end
   end
@@ -936,33 +967,62 @@ defmodule MingaAntigravity.Provider do
   end
 
   @spec handle_resume_error(state(), String.t(), :resume | :load, map()) :: state()
-  defp handle_resume_error(state, target_id, :resume, err) do
-    if load_supported?(state) do
-      state = state |> retire_mcp_server() |> ensure_mcp_server_started()
+  defp handle_resume_error(state, target_id, method, err) do
+    status = rpc_error_status(err)
 
-      send_rpc(
-        %{state | replaying?: true},
-        "session/load",
-        Protocol.session_load_params(target_id, state.workdir, mcp_servers_for_session(state)),
-        {:session_resume, target_id, :load}
-      )
-    else
-      fallback_to_new_session(state, target_id, err)
+    missing? =
+      match?(%{"code" => -32_603, "message" => "Session not found"}, err) and
+        status in [nil, 404, "NOT_FOUND"]
+
+    method_not_found? = match?(%{"code" => -32_601}, err) and status in [nil, "UNIMPLEMENTED"]
+
+    cond do
+      method == :resume and (method_not_found? or missing?) and load_supported?(state) ->
+        state |> retire_mcp_server() |> restore_session(target_id, :load)
+
+      missing? ->
+        fallback_to_new_session(state, target_id, err)
+
+      method_not_found? ->
+        refuse_unsupported_restore(state)
+
+      true ->
+        refuse_restore_rpc(state, err)
     end
   end
 
-  defp handle_resume_error(state, target_id, :load, err) do
-    fallback_to_new_session(state, target_id, err)
+  defp refuse_unsupported_restore(state) do
+    refuse_session_restore(
+      state,
+      "This version of agy does not support restoring the saved chat.",
+      "Update agy to a version that supports session resume or load, then retry this chat."
+    )
+  end
+
+  defp refuse_restore_rpc(state, err) do
+    {_kind, detail} = classify_rpc_error(err)
+    refuse_session_restore(state, "Antigravity could not restore the saved chat (#{detail}).")
+  end
+
+  defp refuse_session_restore(state, reason, action \\ "Resolve the error and retry this chat.") do
+    message =
+      "#{reason} The chat is still linked to its saved session. No new prompt was sent. #{action}"
+
+    # No prompt reached this subprocess. Let the next request retry setup with the same ID.
+    state
+    |> cancel_session_setup()
+    |> retire_subprocess()
+    |> fail_active_request(:request_admission_refused, message)
   end
 
   @spec fallback_to_new_session(state(), String.t(), map()) :: state()
   defp fallback_to_new_session(state, target_id, err) do
     state = state |> retire_mcp_server() |> ensure_mcp_server_started()
-    state = %{state | replaying?: false, resume_session_id: nil, last_acp_session_id: nil}
+    state = %{state | replaying?: false}
 
     emit(state, state.active_request_id || "system", %Event.SystemMessage{
       message:
-        "Could not resume Antigravity session #{target_id} (#{format_rpc_error(err)}); started a new session.",
+        "Could not resume Antigravity session #{target_id} (#{format_rpc_error(err)}); starting a new session.",
       level: :warning
     })
 
@@ -2387,7 +2447,8 @@ defmodule MingaAntigravity.Provider do
         "unauthorized",
         "sign in",
         "login required"
-      ]) or code == 401 or (code == -32000 and String.contains?(lower, "auth"))
+      ]) or code == 401 or rpc_error_status(err) in [401, "UNAUTHENTICATED"] or
+        (code == -32000 and String.contains?(lower, "auth"))
 
     if auth_message? do
       {:auth_failed, "Antigravity CLI is not signed in. Run: agy"}
@@ -2407,14 +2468,10 @@ defmodule MingaAntigravity.Provider do
   @spec classify_prompt_failure(map(), String.t()) :: {prompt_error_kind(), String.t()}
   defp classify_prompt_failure(err, message) do
     code = err["code"]
-    data = err["data"]
-    status = if is_map(data), do: data["status"] || data["code"]
+    status = rpc_error_status(err)
     lower = String.downcase(message)
 
     cond do
-      status in [401, "UNAUTHENTICATED"] ->
-        {:auth_failed, "Antigravity CLI is not signed in. Run: agy"}
-
       code == 429 or status in [429, "RESOURCE_EXHAUSTED", "USAGE_LIMIT_REACHED"] or
           String.contains?(lower, [
             "usage limit",
@@ -2440,6 +2497,10 @@ defmodule MingaAntigravity.Provider do
         {:provider_error, message}
     end
   end
+
+  @spec rpc_error_status(map()) :: term()
+  defp rpc_error_status(%{"data" => data}) when is_map(data), do: data["status"] || data["code"]
+  defp rpc_error_status(_error), do: nil
 
   @spec response_timeout_message?(String.t()) :: boolean()
   defp response_timeout_message?(message) do
