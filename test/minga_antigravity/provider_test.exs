@@ -64,6 +64,7 @@ defmodule MingaAntigravity.ProviderTest do
   cancel_gate = os.environ.get("MOCK_CANCEL_GATE")
   cancel_probe = os.environ.get("MOCK_CANCEL_PROBE") == "1"
   rebind_gate = os.environ.get("MOCK_REBIND_GATE")
+  rebind_session_id = os.environ.get("MOCK_REBIND_SESSION_ID")
   exit_on_rebind = os.environ.get("MOCK_EXIT_ON_REBIND") == "1"
   prompt_gate = os.environ.get("MOCK_PROMPT_GATE")
   stall_setup = os.environ.get("MOCK_STALL_SETUP")
@@ -167,7 +168,7 @@ defmodule MingaAntigravity.ProviderTest do
           wait_for_gate(rebind_gate)
       if exit_on_rebind:
           sys.exit(2)
-      reply(mid, session_payload(sid))
+      reply(mid, session_payload(rebind_session_id or sid))
       if rebind_gate:
           print(json.dumps({"jsonrpc": "2.0", "id": "after-rebind", "method": "custom/probe", "params": {}}), flush=True)
 
@@ -1703,6 +1704,53 @@ defmodule MingaAntigravity.ProviderTest do
     assert_receive {:agent_provider_event, "req-p3", %Event.TextDelta{delta: "sess-1"}}, 2_000
     assert_receive {:agent_provider_event, "req-p3", %Event.AgentEnd{}}, 2_000
     GenServer.stop(pid3)
+  end
+
+  for {resume_support, method} <- [{"1", "session/resume"}, {"0", "session/load"}] do
+    @tag :tmp_dir
+    test "rejects a different session ID from startup #{method} without changing the saved binding",
+         %{tmp_dir: tmp_dir} do
+      method = unquote(method)
+      gate = Path.join(tmp_dir, "resume-gate")
+
+      {dir, records, wrapper} =
+        recorded_mock_acp(%{
+          "MOCK_RESUME_SUPPORT" => unquote(resume_support),
+          "MOCK_REBIND_SESSION_ID" => "different-session",
+          "MOCK_REBIND_GATE" => gate,
+          "MOCK_RECORD_PROMPTS" => "1"
+        })
+
+      store_path = Path.join(dir, "session_map.json")
+
+      assert :ok =
+               MingaAntigravity.SessionMap.put("saved-chat", "original-session",
+                 store_path: store_path
+               )
+
+      {:ok, pid} =
+        Provider.start_link(
+          subscriber: self(),
+          workdir: dir,
+          binary: wrapper,
+          session_id: "saved-chat",
+          store_path: store_path
+        )
+
+      assert :ok = send_test_prompt(pid, "resume", "Continue this conversation")
+      assert :ok = File.touch(gate)
+      assert_refused("resume", "returned another session while resuming")
+
+      assert [
+               %{"method" => ^method, "params" => %{"sessionId" => "original-session"}},
+               %{"method" => "late_reply_processed"}
+             ] = wait_for_records(records, 2)
+
+      assert MingaAntigravity.SessionMap.get("saved-chat", store_path: store_path) ==
+               "original-session"
+
+      GenServer.stop(pid)
+    end
   end
 
   test "runs concurrent sessions independently and reaps/respawns idle subprocesses" do
