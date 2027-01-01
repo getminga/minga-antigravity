@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-- Antigravity ends the turn when `agy` reports a response timeout or stops responding. Minga keeps the partial answer and tool output, and the extension never resends the interrupted prompt. Review unfinished tools before sending a follow-up. Minga builds with the [external-provider no-replay guard](https://github.com/getminga/minga/pull/6709) show a timeout without offering Retry. Builds without that guard, including builds that only have [the earlier timeout handling](https://github.com/getminga/minga/pull/6703), show a regular chat error instead.
-- Set `:prompt_timeout_ms` to change how long Antigravity waits without a progress update. The default is two minutes, excluding time spent waiting for a question or approval. Set it to `0` to turn off local response timeouts.
-- Follow-up messages wait for the CLI to confirm the previous prompt ended and, when IDE tools are enabled, reconnect to a fresh endpoint. If that cannot be confirmed, Antigravity refuses the follow-up without restarting the CLI or cancelling earlier Minga jobs.
-- Concurrent Antigravity chats in the same editor no longer overwrite each other's saved session bindings. If the CLI returns a different session ID while restoring a chat, Antigravity keeps the original binding and refuses to send the prompt to the other session.
+Requires `minga_sdk` 0.2.2 or later in the 0.2 series. No configuration or saved-session migration is needed.
+
+- Antigravity ends the turn when `agy` reports a timeout or stops responding. The partial reply and tool output stay visible, and the interrupted prompt is not replayed. Review unfinished tools before sending a follow-up. [#14](https://github.com/getminga/minga-antigravity/pull/14)
+- The new `:prompt_timeout_ms` option defaults to two minutes without progress, excluding time spent waiting for a question or approval. Set it to `0` to disable the local timeout. [#14](https://github.com/getminga/minga-antigravity/pull/14)
+- After a timeout, a follow-up waits for the CLI to confirm the previous turn ended. If IDE tools were connected, the CLI must also reconnect them through a fresh endpoint. If either required step fails, Antigravity refuses the follow-up without restarting the CLI or cancelling earlier Minga jobs. [#14](https://github.com/getminga/minga-antigravity/pull/14)
+- Minga builds with the [external-provider no-replay guard](https://github.com/getminga/minga/pull/6709) show a timeout without offering Retry. Older hosts, including builds with [the earlier timeout handling](https://github.com/getminga/minga/pull/6703) but not that guard, show a regular chat error instead. [#15](https://github.com/getminga/minga-antigravity/pull/15)
+- Concurrent chats in one Minga instance keep their own saved session bindings. If the CLI returns a different session ID while restoring a chat, Antigravity keeps the original binding and does not send the prompt to the other session. [#16](https://github.com/getminga/minga-antigravity/pull/16)
 
 ## 0.5.0
 
